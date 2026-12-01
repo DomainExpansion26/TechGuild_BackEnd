@@ -3,13 +3,13 @@ package main
 import (
 	"log"
 	"strings"
+	paymentprovider "techguild-backend/integrations/paymentprovider"
 
-	"techguild-backend/src/config"
-	"techguild-backend/src/services"
-	razorpay "techguild-backend/src/services/razorpay"
+	"techguild-backend/config"
+	razorpay "techguild-backend/integrations/razorpay"
 )
 
-func buildPaymentProvider(cfg *config.Config) services.PaymentProvider {
+func buildPaymentProvider(cfg *config.Config) paymentprovider.PaymentProvider {
 	providerName := strings.TrimSpace(strings.ToLower(cfg.PaymentProvider))
 	if providerName == "" {
 		providerName = "mock"
@@ -18,7 +18,7 @@ func buildPaymentProvider(cfg *config.Config) services.PaymentProvider {
 	switch providerName {
 	case "mock":
 		log.Println("payment provider: mock")
-		return services.NewMockPaymentProvider()
+		return paymentprovider.NewMockPaymentProvider()
 
 	case "razorpay":
 		keyID := cfg.RazorpayKeyID
