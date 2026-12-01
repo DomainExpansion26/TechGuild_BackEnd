@@ -4,20 +4,41 @@ import (
 	"context"
 	"log"
 	"net/http"
+	apidoc "techguild-backend/apidoc"
+	razorpay "techguild-backend/integrations/razorpay"
+	authctl "techguild-backend/modules/auth/controller"
+	authrt "techguild-backend/modules/auth/routes"
+	guildhallrt "techguild-backend/modules/guildhall/routes"
+	kycctl "techguild-backend/modules/kyc/controller"
+	kycjobs "techguild-backend/modules/kyc/jobs"
+	kycrepo "techguild-backend/modules/kyc/repository"
+	kycrt "techguild-backend/modules/kyc/routes"
+	kycsvc "techguild-backend/modules/kyc/service"
+	partyrt "techguild-backend/modules/party/routes"
+	paymentsctl "techguild-backend/modules/payments/controller"
+	paymentsjobs "techguild-backend/modules/payments/jobs"
+	paymentsrepo "techguild-backend/modules/payments/repository"
+	paymentsrt "techguild-backend/modules/payments/routes"
+	paymentssvc "techguild-backend/modules/payments/service"
+	profilectl "techguild-backend/modules/profile/controller"
+	profilert "techguild-backend/modules/profile/routes"
+	questboardctl "techguild-backend/modules/questboard/controller"
+	questboardrt "techguild-backend/modules/questboard/routes"
+	taskmanagementrt "techguild-backend/modules/taskmanagement/routes"
+	walletctl "techguild-backend/modules/wallet/controller"
+	walletrepo "techguild-backend/modules/wallet/repository"
+	walletrt "techguild-backend/modules/wallet/routes"
+	walletsvc "techguild-backend/modules/wallet/service"
 
 	"github.com/danielgtaylor/huma/v2/adapters/humagin"
 	"github.com/gin-gonic/gin"
 
-	"techguild-backend/src/config"
-	"techguild-backend/src/controllers"
-	"techguild-backend/src/database/migration"
-	"techguild-backend/src/database/postgres"
-	"techguild-backend/src/jobs"
-	"techguild-backend/src/middleware"
-	"techguild-backend/src/repository"
-	"techguild-backend/src/routes"
-	"techguild-backend/src/services"
-	"techguild-backend/src/utils"
+	"techguild-backend/config"
+	"techguild-backend/database/migration"
+	"techguild-backend/database/postgres"
+	"techguild-backend/jobs"
+	"techguild-backend/middleware"
+	"techguild-backend/utils"
 )
 
 func main() {
@@ -51,7 +72,7 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	apiConfig := routes.APIConfig()
+	apiConfig := apidoc.APIConfig()
 
 	api := humagin.New(router, apiConfig)
 
@@ -74,13 +95,13 @@ func main() {
 	// Payment & Payout services
 	// --------------------------------------------------
 
-	paymentMethodService := services.NewPaymentMethodService(cfg, paymentProvider)
-	payoutMethodService := services.NewPayoutMethodService(cfg, paymentProvider)
+	paymentMethodService := paymentssvc.NewPaymentMethodService(cfg, paymentProvider)
+	payoutMethodService := walletsvc.NewPayoutMethodService(cfg, paymentProvider)
 
-	paymentMethodController := controllers.NewPaymentMethodController(paymentMethodService)
-	payoutMethodController := controllers.NewPayoutMethodController(payoutMethodService)
+	paymentMethodController := paymentsctl.NewPaymentMethodController(paymentMethodService)
+	payoutMethodController := walletctl.NewPayoutMethodController(payoutMethodService)
 	//1. Initialize Service (Assuming redisClient is available)
-	verificationService := services.NewVerificationService(postgres.RedisDB)
+	verificationService := kycsvc.NewVerificationService(postgres.RedisDB)
 
 	// ---- Phase 3: Go owns routing; Python only writes ML evidence ----
 	// Attach the env-loaded policy (shadow mode / rollout cohort /
@@ -93,48 +114,48 @@ func main() {
 	if err != nil {
 		log.Fatalf("IP resolver init: %v", err)
 	}
-	attemptsRepo := repository.NewAttemptsRepository()
+	attemptsRepo := kycrepo.NewAttemptsRepository()
 	if err := verificationService.SetRateLimiter(attemptsRepo, ipResolver, cfg.KYCIPPepper); err != nil {
 		log.Fatalf("KYC rate limiter init: %v", err)
 	}
 
-	jobs.StartKYCRouter(context.Background(), verificationService, cfg.RouterIntervalSeconds, 50)
+	kycjobs.StartKYCRouter(context.Background(), verificationService, cfg.RouterIntervalSeconds, 50)
 
 	// --------------------------------------------------
 	// Quest Milestone flow
 	// --------------------------------------------------
 
-	questMilestoneController := controllers.NewQuestMilestoneController(cfg)
-	milestoneFundingService := services.NewMilestoneFundingService(cfg, paymentProvider)
-	milestoneFundingController := controllers.NewMilestoneFundingControllerFromService(milestoneFundingService)
-	milestoneReleaseController := controllers.NewMilestoneReleaseController(cfg, paymentProvider)
+	questMilestoneController := questboardctl.NewQuestMilestoneController(cfg)
+	milestoneFundingService := paymentssvc.NewMilestoneFundingService(cfg, paymentProvider)
+	milestoneFundingController := paymentsctl.NewMilestoneFundingControllerFromService(milestoneFundingService)
+	milestoneReleaseController := paymentsctl.NewMilestoneReleaseController(cfg, paymentProvider)
 
-	jobs.StartReconciliationJob(cfg, milestoneFundingService)
+	paymentsjobs.StartReconciliationJob(cfg, milestoneFundingService)
 
 	// KYC stale-pending escalator cron (manual review only; never auto-approves)
-	jobs.StartStalePendingEscalator(verificationService)
+	kycjobs.StartStalePendingEscalator(verificationService)
 
 	// KYC document retention cron (DPDP Act): deletes document images for
 	// approved/rejected records after KYCDocRetentionDays. Pending and
 	// under_review records are never touched — admins need them to review.
-	go jobs.StartKYCDocumentCleanup(context.Background(), cfg.KYCDocRetentionDays)
+	go kycjobs.StartKYCDocumentCleanup(context.Background(), cfg.KYCDocRetentionDays)
 
 	// --------------------------------------------------
 	// Wallet + Withdrawal + Refund
 	// --------------------------------------------------
 
-	walletController := controllers.NewWalletController(cfg)
-	walletWithdrawalController := controllers.NewWalletWithdrawalController(cfg, paymentProvider)
-	refundController := controllers.NewRefundController(cfg, paymentProvider)
-	questController := controllers.NewQuestController(cfg, paymentProvider)
+	walletController := walletctl.NewWalletController(cfg)
+	walletWithdrawalController := walletctl.NewWalletWithdrawalController(cfg, paymentProvider)
+	refundController := paymentsctl.NewRefundController(cfg, paymentProvider)
+	questController := questboardctl.NewQuestController(cfg, paymentProvider)
 
 	// --------------------------------------------------
 	// Webhook infrastructure
 	// --------------------------------------------------
 
-	webhookEventRepo := repository.NewPaymentWebhookEventRepository()
-	payoutMethodRepoForWebhook := repository.NewPayoutMethodRepository()
-	webhookService := services.NewWebhookService(
+	webhookEventRepo := paymentsrepo.NewPaymentWebhookEventRepository()
+	payoutMethodRepoForWebhook := walletrepo.NewPayoutMethodRepository()
+	webhookService := paymentssvc.NewWebhookService(
 		webhookEventRepo,
 		payoutMethodRepoForWebhook,
 		milestoneFundingService,
@@ -142,56 +163,56 @@ func main() {
 
 	if cfg.RazorpayWebhookSecret != "" {
 		webhookService.RegisterVerifier(
-			services.NewRazorpayWebhookVerifier(cfg.RazorpayWebhookSecret),
+			razorpay.NewRazorpayWebhookVerifier(cfg.RazorpayWebhookSecret),
 		)
 	}
 
-	webhookController := controllers.NewWebhookController(webhookService)
+	webhookController := paymentsctl.NewWebhookController(webhookService)
 
 	// --------------------------------------------------
 	// Other controllers
 	// --------------------------------------------------
 
-	authController := controllers.NewAuthController(cfg)
-	profileController := controllers.NewProfileController(cfg)
-	locationController := controllers.NewLocationController(cfg)
-	settingsController := controllers.NewSettingsController(cfg)
-	oauthController := controllers.NewOAuthController(cfg)
-	verificationController := controllers.NewVerificationController(verificationService)
+	authController := authctl.NewAuthController(cfg)
+	profileController := profilectl.NewProfileController(cfg)
+	locationController := profilectl.NewLocationController(cfg)
+	settingsController := profilectl.NewSettingsController(cfg)
+	oauthController := authctl.NewOAuthController(cfg)
+	verificationController := kycctl.NewVerificationController(verificationService)
 	verificationController.SetIPResolver(ipResolver)
 
 	// --------------------------------------------------
 	// Route registration
 	// --------------------------------------------------
 
-	routes.RegisterAuthRoutes(api, authController)
-	routes.RegisterProfileRoutes(api, profileController)
-	routes.RegisterLocationRoutes(api, locationController)
-	routes.RegisterSettingsRoutes(api, settingsController)
-	routes.RegisterOAuthRoutes(api, oauthController)
+	authrt.RegisterAuthRoutes(api, authController)
+	profilert.RegisterProfileRoutes(api, profileController)
+	profilert.RegisterLocationRoutes(api, locationController)
+	profilert.RegisterSettingsRoutes(api, settingsController)
+	authrt.RegisterOAuthRoutes(api, oauthController)
 
-	routes.RegisterPartyRoutes(api)
-	routes.RegisterVerificationRoutes(api, verificationController)
-	routes.RegisterTwoFactorRoutes(api)
+	partyrt.RegisterPartyRoutes(api)
+	kycrt.RegisterVerificationRoutes(api, verificationController)
+	authrt.RegisterTwoFactorRoutes(api)
 
-	routes.RegisterQuestApplicationRoutes(api)
-	routes.RegisterQuestRoutes(api, questController)
-	routes.RegisterTaskManagementRoutes(api)
-	routes.RegisterGuildhallRoutes(api)
+	questboardrt.RegisterQuestApplicationRoutes(api)
+	questboardrt.RegisterQuestRoutes(api, questController)
+	taskmanagementrt.RegisterTaskManagementRoutes(api)
+	guildhallrt.RegisterGuildhallRoutes(api)
 
-	routes.RegisterQuestMilestoneRoutes(api, questMilestoneController)
-	routes.RegisterMilestoneAttachmentRoutes(api)
-	routes.RegisterPartyTaskManagementRoutes(api)
-	routes.RegisterMilestoneFundingRoutes(api, milestoneFundingController)
-	routes.RegisterMilestoneReleaseRoutes(api, milestoneReleaseController)
-	routes.RegisterWalletRoutes(api, walletController)
-	routes.RegisterWalletWithdrawalRoutes(api, walletWithdrawalController)
-	routes.RegisterRefundRoutes(api, refundController)
+	questboardrt.RegisterQuestMilestoneRoutes(api, questMilestoneController)
+	taskmanagementrt.RegisterMilestoneAttachmentRoutes(api)
+	taskmanagementrt.RegisterPartyTaskManagementRoutes(api)
+	paymentsrt.RegisterMilestoneFundingRoutes(api, milestoneFundingController)
+	paymentsrt.RegisterMilestoneReleaseRoutes(api, milestoneReleaseController)
+	walletrt.RegisterWalletRoutes(api, walletController)
+	walletrt.RegisterWalletWithdrawalRoutes(api, walletWithdrawalController)
+	paymentsrt.RegisterRefundRoutes(api, refundController)
 
-	routes.RegisterPaymentMethodRoutes(api, paymentMethodController)
-	routes.RegisterPayoutMethodRoutes(api, payoutMethodController)
+	paymentsrt.RegisterPaymentMethodRoutes(api, paymentMethodController)
+	walletrt.RegisterPayoutMethodRoutes(api, payoutMethodController)
 
-	routes.RegisterWebhookRoutes(api, webhookController)
+	paymentsrt.RegisterWebhookRoutes(api, webhookController)
 
 	// -------- DISABLED (project-based, replaced by Quest flow) --------
 	// routes.RegisterContractRoutes(api)

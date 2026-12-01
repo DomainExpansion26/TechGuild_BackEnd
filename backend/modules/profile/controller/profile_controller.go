@@ -1,0 +1,483 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"path/filepath"
+	"strings"
+	"techguild-backend/apperrors"
+	profiledto "techguild-backend/modules/profile/dto"
+	profilesvc "techguild-backend/modules/profile/service"
+	"time"
+
+	"techguild-backend/config"
+	"techguild-backend/utils"
+
+	"github.com/danielgtaylor/huma/v2"
+)
+
+type ProfileController struct {
+	cfg *config.Config
+}
+
+func NewProfileController(cfg *config.Config) *ProfileController {
+	return &ProfileController{cfg: cfg}
+}
+
+// ---------- CreateIndividualProfile (JSON body version) ----------
+
+func (c *ProfileController) CreateIndividualProfileHandler(ctx context.Context, input *profiledto.IndividualProfileInput) (*profiledto.IndividualProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.CreateIndividualProfile(userID, input.Body)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.IndividualProfileOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Individual profile created successfully",
+			PublicUrlSlug: slug},
+	}, nil
+}
+
+// ---------- UpdateIndividualProfile ----------
+
+func (c *ProfileController) UpdateIndividualProfileHandler(ctx context.Context, input *profiledto.UpdateIndividualProfileInput) (*profiledto.UpdateIndividualProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.UpdateIndividualProfile(userID, input.Body)
+
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UpdateIndividualProfileOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Individual profile updated successfully",
+			PublicUrlSlug: slug},
+	}, nil
+}
+
+// ---------- CreateOrUpdateAgencyProfile ----------
+
+func (c *ProfileController) CreateAgencyProfileHandler(ctx context.Context, input *profiledto.AgencyProfileInput) (*profiledto.AgencyProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.CreateAgencyProfile(userID, input.Body)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.AgencyProfileOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Agency profile created successfully",
+			PublicUrlSlug: slug},
+	}, nil
+}
+
+func (c *ProfileController) UpdateAgencyProfileHandler(ctx context.Context, input *profiledto.UpdateAgencyProfileInput) (*profiledto.UpdateAgencyProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.UpdateAgencyProfile(userID, input.Body)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UpdateAgencyProfileOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Agency profile updated successfully",
+			PublicUrlSlug: slug},
+	}, nil
+}
+
+// ---------- CreateOrUpdateClientProfile ----------
+func (c *ProfileController) CreateClientProfileHandler(ctx context.Context, input *profiledto.ClientProfileInput) (*profiledto.ClientProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.CreateClientProfile(userID, input.Body)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.ClientProfileOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Client profile created successfully",
+			PublicUrlSlug: slug},
+	}, nil
+}
+
+func (c *ProfileController) UpdateClientProfileHandler(ctx context.Context, input *profiledto.UpdateClientProfileInput) (*profiledto.UpdateClientProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.UpdateClientProfile(userID, input.Body)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UpdateClientProfileOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Client profile updated successfully",
+			PublicUrlSlug: slug},
+	}, nil
+}
+
+// ---------- GetMyProfile ----------
+
+func (c *ProfileController) GetMyProfileHandler(ctx context.Context, input *profiledto.GetMyProfileInput) (*profiledto.GetMyProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	profile, err := profileService.GetMyProfile(userID)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.GetMyProfileOutput{Body: *profile}, nil
+}
+
+// ---------- UploadResume ----------
+func (c *ProfileController) UploadResumeHandler(ctx context.Context, input *profiledto.UploadResumeInput) (*profiledto.UploadResumeOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	form := input.RawBody.Data()
+	file := form.Resume
+
+	if strings.ToLower(filepath.Ext(file.Filename)) != ".pdf" {
+		return nil, huma.Error400BadRequest("only PDF files are allowed")
+	}
+
+	if file.Size > utils.MaxUploadBytes {
+		return nil, huma.Error400BadRequest("file size exceeds 2MB limit")
+	}
+
+	filename := fmt.Sprintf("%s-%d", userID, time.Now().Unix())
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	fileURL, err := profileService.UploadAndSaveResume(userID, file, filename)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UploadResumeOutput{
+		Body: profiledto.UploadResumeResponse{Message: "resume uploaded successfully", ResumeURL: fileURL},
+	}, nil
+}
+
+// ---------- UploadAvatar ----------
+
+func (c *ProfileController) UploadAvatarHandler(ctx context.Context, input *profiledto.UploadAvatarInput) (*profiledto.UploadAvatarOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	form := input.RawBody.Data()
+	file := form.Avatar
+
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+		return nil, huma.Error400BadRequest("only JPG, PNG, and WebP images are allowed")
+	}
+
+	if file.Size > utils.MaxUploadBytes {
+		return nil, huma.Error400BadRequest("file size exceeds 2MB limit")
+	}
+
+	filename := fmt.Sprintf("%s-%d", userID, time.Now().Unix())
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	fileURL, err := profileService.UploadAndSaveAvatar(userID, file, filename)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UploadAvatarOutput{
+		Body: profiledto.UploadAvatarResponse{Message: "avatar uploaded successfully", AvatarURL: fileURL},
+	}, nil
+}
+
+// ---------- UploadLogo ----------
+func (c *ProfileController) UploadLogoHandler(ctx context.Context, input *profiledto.UploadLogoInput) (*profiledto.UploadLogoOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	form := input.RawBody.Data()
+	file := form.Logo
+
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+		return nil, huma.Error400BadRequest("only JPG, PNG, and WebP images are allowed")
+	}
+
+	if file.Size > utils.MaxUploadBytes {
+		return nil, huma.Error400BadRequest("file size exceeds 2MB limit")
+	}
+
+	filename := fmt.Sprintf("%s-logo-%d", userID, time.Now().Unix())
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	fileURL, err := profileService.UploadAndSaveLogo(userID, file, filename)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UploadLogoOutput{
+		Body: profiledto.UploadLogoResponse{Message: "logo uploaded successfully", LogoURL: fileURL},
+	}, nil
+}
+
+// ---------- DeleteAvatar / DeleteLogo / DeleteResume ----------
+
+func (c *ProfileController) DeleteAvatarHandler(ctx context.Context, input *profiledto.DeleteAvatarInput) (*profiledto.DeleteAvatarOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.DeleteAvatar(userID); err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.DeleteAvatarOutput{
+		Body: profiledto.MessageResponse{Message: "avatar deleted successfully"},
+	}, nil
+}
+
+func (c *ProfileController) DeleteLogoHandler(ctx context.Context, input *profiledto.DeleteLogoInput) (*profiledto.DeleteLogoOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.DeleteLogo(userID); err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.DeleteLogoOutput{
+		Body: profiledto.MessageResponse{Message: "logo deleted successfully"},
+	}, nil
+}
+
+func (c *ProfileController) DeleteResumeHandler(ctx context.Context, input *profiledto.DeleteResumeInput) (*profiledto.DeleteResumeOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.DeleteResume(userID); err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.DeleteResumeOutput{
+		Body: profiledto.MessageResponse{Message: "resume deleted successfully"},
+	}, nil
+}
+
+// ---------- GetPublicProfile ----------
+
+func (c *ProfileController) GetPublicProfileHandler(ctx context.Context, input *profiledto.GetPublicProfileInput) (*profiledto.GetPublicProfileOutput, error) {
+	profileService := profilesvc.NewProfileService(c.cfg)
+	profile, err := profileService.GetPublicProfile(input.Slug)
+	if err != nil {
+		if errors.Is(err, apperrors.ErrProfileNotFound) {
+			return nil, huma.Error404NotFound("profile not found")
+		}
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.GetPublicProfileOutput{Body: *profile}, nil
+}
+
+// ---------- GetUserPoints ----------
+
+func (c *ProfileController) GetUserPointsHandler(ctx context.Context, input *profiledto.GetUserPointsInput) (*profiledto.GetUserPointsOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	points, err := profileService.GetUserPoints(userID)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.GetUserPointsOutput{Body: *points}, nil
+}
+
+// ---------- ExportProfile ----------
+
+func (c *ProfileController) ExportProfileHandler(ctx context.Context, input *profiledto.ExportProfileInput) (*profiledto.ExportProfileOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	result, err := profileService.ExportUserData(userID)
+	if err != nil {
+		if errors.Is(err, apperrors.ErrUserNotFound) {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		if errors.Is(err, apperrors.ErrAccountTypeNotSet) {
+			return nil, huma.Error400BadRequest("account type not set, cannot export profile")
+		}
+		if errors.Is(err, apperrors.ErrProfileNotFound) {
+			return nil, huma.Error404NotFound("profile not found, create it first")
+		}
+		if errors.Is(err, apperrors.ErrInvalidAccountType) {
+			return nil, huma.Error400BadRequest("invalid account type, cannot export profile")
+		}
+		log.Printf("[profile] export failed user=%s: %v", userID, err)
+		return nil, huma.Error500InternalServerError("failed to export user data")
+	}
+
+	return &profiledto.ExportProfileOutput{Body: *result}, nil
+}
+
+// ---------- CheckSlug ----------
+
+func (c *ProfileController) CheckSlugHandler(ctx context.Context, input *profiledto.CheckSlugInput) (*profiledto.CheckSlugOutput, error) {
+	profileService := profilesvc.NewProfileService(c.cfg)
+	resp, err := profileService.CheckSlugAvailability(input.Slug)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.CheckSlugOutput{Body: *resp}, nil
+}
+
+// // ---------- DeprecatedProfileCreate ----------
+
+// func (c *ProfileController) DeprecatedProfileCreateHandler(ctx context.Context, input *dto.DeprecatedProfileCreateInput) (*dto.DeprecatedProfileCreateOutput, error) {
+// 	userID, err := utils.GetUserIDFromHumaContext(ctx)
+// 	if err != nil {
+// 		return nil, huma.Error401Unauthorized(err.Error())
+// 	}
+
+// 	profileService := profilesvc.NewProfileService(c.cfg)
+
+// 	var slug string
+// 	switch input.Body.AccountType {
+// 	case "individual":
+// 		var req profiledto.CreateIndividualProfileRequest
+// 		if err := json.Unmarshal(input.Body.ProfileData, &req); err != nil {
+// 			return nil, huma.Error400BadRequest("invalid request body")
+// 		}
+// 		slug, err = profileService.CreateIndividualProfile(userID, req)
+// 	case "agency":
+// 		var req profiledto.CreateAgencyProfileRequest
+// 		if err := json.Unmarshal(input.Body.ProfileData, &req); err != nil {
+// 			return nil, huma.Error400BadRequest("invalid request body")
+// 		}
+// 		slug, err = profileService.CreateAgencyProfile(userID, req)
+// 	case "client":
+// 		var req profiledto.CreateClientProfileRequest
+// 		if err := json.Unmarshal(input.Body.ProfileData, &req); err != nil {
+// 			return nil, huma.Error400BadRequest("invalid request body")
+// 		}
+// 		slug, err = profileService.CreateClientProfile(userID, req)
+// 	default:
+// 		return nil, huma.Error400BadRequest("unknown account_type: must be individual, agency, or client")
+// 	}
+
+// 	if err != nil {
+// 		if errors.Is(err, apperrors.ErrUserNotFound) {
+// 			return nil, huma.Error404NotFound(err.Error())
+// 		}
+// 		if errors.Is(err, apperrors.ErrProfileAlreadyExists) {
+// 			return nil, huma.Error409Conflict(err.Error())
+// 		}
+// 		if errors.Is(err, apperrors.ErrForbidden) {
+// 			return nil, huma.Error403Forbidden(err.Error())
+// 		}
+// 		if errors.Is(err, apperrors.ErrValidation) {
+// 			return nil, huma.Error400BadRequest(err.Error())
+// 		}
+// 		if errors.Is(err, apperrors.ErrInternal) {
+// 			return nil, huma.Error500InternalServerError(err.Error())
+// 		}
+// 		return nil, huma.Error500InternalServerError(err.Error())
+// 	}
+
+// 	return &dto.DeprecatedProfileCreateOutput{
+// 		Body: profiledto.CreateProfileResponse{
+// 			Message:       "Profile created successfully (deprecated: use POST /v1/profile/{type} instead)",
+// 			PublicUrlSlug: slug,
+// 		},
+// 	}, nil
+// }
+
+// mapProfileError centralizes mapping of service-layer sentinel errors
+// to HTTP status codes, avoiding duplication across handlers.
+func mapProfileError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, apperrors.ErrUserNotFound):
+		return huma.Error404NotFound(err.Error())
+	case errors.Is(err, apperrors.ErrProfileNotFound):
+		return huma.Error404NotFound("profile not found, create it first")
+	case errors.Is(err, apperrors.ErrProfileAlreadyExists):
+		return huma.Error409Conflict(err.Error())
+	case errors.Is(err, apperrors.ErrForbidden):
+		return huma.Error403Forbidden(err.Error())
+	case errors.Is(err, apperrors.ErrValidation):
+		return huma.Error400BadRequest(err.Error())
+	case errors.Is(err, apperrors.ErrNothingToDelete):
+		return huma.Error400BadRequest(err.Error())
+	case errors.Is(err, apperrors.ErrAccountTypeNotSet):
+		return huma.Error400BadRequest("account type not set")
+	case errors.Is(err, apperrors.ErrInvalidAccountType):
+		return huma.Error400BadRequest("invalid account type")
+	case errors.Is(err, apperrors.ErrInvalidPassword):
+		return huma.Error401Unauthorized("invalid password")
+	case errors.Is(err, apperrors.ErrSessionNotFound):
+		return huma.Error404NotFound("session not found")
+	case errors.Is(err, apperrors.ErrPasswordNotSet):
+		return huma.Error400BadRequest(err.Error())
+	case errors.Is(err, apperrors.ErrProfilePrivate):
+		return huma.Error404NotFound("this profile is private")
+	default:
+		log.Printf("[profile] unhandled error: %v", err)
+		return huma.Error500InternalServerError("internal server error")
+	}
+}
