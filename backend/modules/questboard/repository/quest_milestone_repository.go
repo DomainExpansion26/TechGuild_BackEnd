@@ -112,6 +112,11 @@ type QuestMilestoneRepository interface {
 	// Update
 	Update(m *models.QuestMilestone) error
 	UpdateStatus(id uuid.UUID, status models.MilestoneStatus) error
+	// UpdateStatusCAS advances the milestone only when it is still in `from`.
+	UpdateStatusCAS(id uuid.UUID, from, to models.MilestoneStatus) (bool, error)
+	// FindNextUnfunded returns the lowest-order milestone awaiting escrow
+	// funding (status agreed), or nil when none.
+	FindNextUnfunded(questID uuid.UUID) (*models.QuestMilestone, error)
 	UpdateStatusWithTimestamp(id uuid.UUID, status models.MilestoneStatus, timestampField string, ts time.Time) error
 
 	// Delete
@@ -341,6 +346,34 @@ func (r *questMilestoneRepository) UpdateWithTasks(m *models.QuestMilestone, set
 
 		return nil
 	})
+}
+
+// UpdateStatusCAS advances the milestone only when the row is still in the
+// expected `from` state, so a stale request cannot clobber it.
+func (r *questMilestoneRepository) UpdateStatusCAS(id uuid.UUID, from, to models.MilestoneStatus) (bool, error) {
+	res := r.db.Model(&models.QuestMilestone{}).
+		Where("id = ? AND status = ?", id, from).
+		Updates(map[string]interface{}{"status": to, "updated_at": time.Now()})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
+// FindNextUnfunded returns the next sequential milestone awaiting escrow
+// funding (status agreed), or nil when the quest has none.
+func (r *questMilestoneRepository) FindNextUnfunded(questID uuid.UUID) (*models.QuestMilestone, error) {
+	var m models.QuestMilestone
+	err := r.db.Where("quest_id = ? AND status = ?", questID, models.MilestoneStatusAgreed).
+		Order("order_index ASC").
+		First(&m).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &m, nil
 }
 
 func (r *questMilestoneRepository) UpdateStatus(id uuid.UUID, status models.MilestoneStatus) error {

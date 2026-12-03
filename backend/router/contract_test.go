@@ -15,6 +15,8 @@ import (
 	walletrt "techguild-backend/modules/wallet/routes"
 	"testing"
 
+	chatroutes "techguild-chat/routes"
+
 	"techguild-backend/utils"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -40,6 +42,7 @@ func registerAllRoutes(api huma.API) {
 	questboardrt.RegisterQuestMilestoneRoutes(api, nil)
 	taskmanagementrt.RegisterMilestoneAttachmentRoutes(api)
 	taskmanagementrt.RegisterPartyTaskManagementRoutes(api)
+	taskmanagementrt.RegisterFreelancerTaskManagementRoutes(api)
 	paymentsrt.RegisterMilestoneFundingRoutes(api, nil)
 	paymentsrt.RegisterMilestoneReleaseRoutes(api, nil)
 	walletrt.RegisterWalletRoutes(api, nil)
@@ -48,6 +51,11 @@ func registerAllRoutes(api huma.API) {
 	paymentsrt.RegisterPaymentMethodRoutes(api, nil)
 	walletrt.RegisterPayoutMethodRoutes(api, nil)
 	paymentsrt.RegisterWebhookRoutes(api, nil)
+
+	// ChatSystem (techguild-chat): the same 18 /v1/communication/* endpoints
+	// main() wires. A nil redis client and nil controllers are fine here —
+	// no handler or middleware body runs during spec rendering.
+	chatroutes.RegisterCommunicationRoutes(api, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 func buildTestAPI(t *testing.T) huma.API {
@@ -221,6 +229,8 @@ var bodylessOps = map[string]struct{}{
 	"set-primary-client-payment-method": {},
 	"set-primary-payout-method":         {},
 	"publish-quest":                     {},
+	// ChatSystem: path-param-only pin operation, no request body by design.
+	"pin-channel-message": {},
 }
 
 func opsOf(item *huma.PathItem) []*huma.Operation {

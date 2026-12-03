@@ -178,6 +178,27 @@ func (c *QuestMilestoneController) RequestRevisionHandler(
 }
 
 // ============================================================
+// 7b. CANCEL MILESTONE APPROVAL (client, pre-funding)
+// ============================================================
+
+func (c *QuestMilestoneController) CancelMilestoneApprovalHandler(
+	ctx context.Context,
+	input *questboarddto.CancelMilestoneApprovalInput,
+) (*questboarddto.CancelMilestoneApprovalOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	resp, err := c.svc.CancelApproval(userID, input.QuestID, input.MilestoneID, input.Body)
+	if err != nil {
+		return nil, mapQuestMilestoneError(err)
+	}
+
+	return &questboarddto.CancelMilestoneApprovalOutput{Body: *resp}, nil
+}
+
+// ============================================================
 // 8. GET MILESTONE (shared)
 // ============================================================
 
@@ -256,7 +277,11 @@ func mapQuestMilestoneError(err error) error {
 		errors.Is(err, apperrors.ErrQMSNotQuestClient):
 		return huma.Error403Forbidden(err.Error())
 
+	case errors.Is(err, apperrors.ErrQMSCancelApprovalConflict):
+		return huma.Error409Conflict(err.Error())
+
 	case errors.Is(err, apperrors.ErrQMSInvalidState),
+		errors.Is(err, apperrors.ErrQMSInvalidAttachment),
 		errors.Is(err, apperrors.ErrQMSCannotDelete),
 		errors.Is(err, apperrors.ErrQMSCannotEdit),
 		errors.Is(err, apperrors.ErrQMSQuestNotInProgress),

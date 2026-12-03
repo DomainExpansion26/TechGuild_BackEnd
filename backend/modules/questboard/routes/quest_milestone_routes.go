@@ -164,6 +164,7 @@ func RegisterQuestMilestoneRoutes(
 		Path:        "/v1/quests/{id}/milestones/{milestone_id}/request-revision",
 		Tags:        []string{"Client / Milestones & Escrow"},
 		Summary:     "[Client] Request milestone revision",
+		Description: "Pre-work (awaiting_client_review -> revision_requested) and post-delivery (submitted_for_release -> work_in_progress) revision requests. Optional attachment_urls carry up to 5 https reference screenshots for the Request For Revision modal.",
 		Middlewares: authMw,
 		RequestBody: &huma.RequestBody{
 			Required: true,
@@ -177,6 +178,28 @@ func RegisterQuestMilestoneRoutes(
 			},
 		},
 	}, c.RequestRevisionHandler)
+
+	// Cancel milestone approval before escrow funding (agreed -> awaiting_client_review).
+	huma.Register(api, huma.Operation{
+		Security:    bearer,
+		OperationID: "cancel-milestone-approval",
+		Method:      "POST",
+		Path:        "/v1/quests/{id}/milestones/{milestone_id}/cancel-approval",
+		Tags:        []string{"Client / Milestones & Escrow"},
+		Summary:     "[Client] Cancel milestone approval before escrow funding",
+		Description: "Compare-and-set: only an approved-but-unfunded milestone (status agreed) can return to awaiting_client_review. Returns 409 Conflict once escrow is funded or work has started.",
+		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Required: false,
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: questboarddto.CancelMilestoneApprovalBody{
+						Reason: "Scope changed before funding",
+					},
+				},
+			},
+		},
+	}, c.CancelMilestoneApprovalHandler)
 
 	// ============================================================
 	// SHARED — Read

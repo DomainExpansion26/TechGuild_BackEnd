@@ -30,7 +30,7 @@ func RegisterTaskManagementRoutes(api huma.API) {
 		Path:        "/v1/client/task-management/metrics",
 		Tags:        []string{"Client / Task Management"},
 		Summary:     "[Client] Get task management dashboard metrics",
-		Description: "Returns the 5 primary KPI metric counts for the client. Can be scoped to a specific quest via query parameter.",
+		Description: "Returns the 5 KPI cards (active quests, milestones, tasks, pending reviews, upcoming deadlines) scoped to the caller's quests. active_quests counts strictly in_progress; pending_reviews counts awaiting_client_review + submitted_for_release; upcoming_deadlines counts unreleased milestones due within 7 days or overdue. Optionally scoped to one quest via quest_id.",
 		Middlewares: clientAuthMw,
 	}, taskmanagementctl.GetTaskManagementMetricsHandler)
 
@@ -41,8 +41,8 @@ func RegisterTaskManagementRoutes(api huma.API) {
 		Method:      "GET",
 		Path:        "/v1/client/task-management/quests/active",
 		Tags:        []string{"Client / Task Management"},
-		Summary:     "[Client] List client's active quests",
-		Description: "Returns all in-progress or completed quests for the authenticated client with progress percentages.",
+		Summary:     "[Client] List client's quests (Multi-Quest Table)",
+		Description: "Multi-Quest Table rows with status/sort filters (status=active|completed|closed|all, sort=default|due_soon|priority). Each row carries priority, starts_on/ends_on, days_left, progress_percent, milestone counts, and assignee_name/type/verified.",
 		Middlewares: clientAuthMw,
 	}, taskmanagementctl.GetActiveQuestsHandler)
 
@@ -219,7 +219,7 @@ func RegisterTaskManagementRoutes(api huma.API) {
 		Path:        "/v1/client/task-management/quests/{quest_id}/activities",
 		Tags:        []string{"Client / Task Management"},
 		Summary:     "[Client] Get chronological activity audit log for a quest",
-		Description: "Powers the Recent Activities timeline popup drawer.",
+		Description: "Powers the Recent Activities drawer. Optional days=N filters to the trailing window (e.g. days=7 for the 'Last 7 days' pill).",
 		Middlewares: clientAuthMw,
 	}, taskmanagementctl.GetQuestActivitiesTMDHandler)
 

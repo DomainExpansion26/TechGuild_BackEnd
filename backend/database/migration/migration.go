@@ -6,6 +6,8 @@ import (
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 
+	chatmodels "techguild-chat/models"
+
 	"gorm.io/gorm"
 )
 
@@ -67,6 +69,9 @@ func Migrate() {
 		&models.QuestReview{},
 		&models.MilestoneApprovalLog{},
 
+		// Solo freelancer deliverable verification / export library
+		&models.MilestoneExportPackage{},
+
 		// Party collaboration (team assignment + deliverables)
 		&models.MilestoneAssignment{},
 		&models.MilestoneAttachment{},
@@ -123,6 +128,12 @@ func Migrate() {
 	// Raw SQL: KYC Phase 4 attempt audit trail + rate-limit counters
 	if err := migrateVerificationAttempts(postgres.DB); err != nil {
 		log.Fatal("Verification attempts migration failed:", err)
+	}
+
+	// ChatSystem (techguild-chat): chat_channels, channel_members,
+	// communication_records, message_reactions + their indexes.
+	if err := chatmodels.AutoMigrate(postgres.DB); err != nil {
+		log.Fatal("ChatSystem models migration failed:", err)
 	}
 
 	log.Println("Database Migrated Successfully")

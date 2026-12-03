@@ -2,6 +2,7 @@ package routes
 
 import (
 	"techguild-chat/controllers"
+	"techguild-chat/dto"
 	"techguild-chat/middleware"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -27,7 +28,6 @@ func RegisterCommunicationRoutes(
 	tags := []string{"Communication"}
 	sec := []map[string][]string{{"BearerAuth": {}}}
 
-
 	// 1. GET /v1/communication/channels — List user's channels (quest/party/dm, grouped by type)
 	huma.Register(api, huma.Operation{
 		Security:    sec,
@@ -50,6 +50,15 @@ func RegisterCommunicationRoutes(
 		Summary:     "Create 1:1 DM channel",
 		Description: "Creates or returns an existing 1:1 direct message channel between the authenticated user and recipient.",
 		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.CreateDMChannelRequest{
+						RecipientID: "123e4567-e89b-12d3-a456-426614174000",
+					},
+				},
+			},
+		},
 	}, channelCtrl.CreateDMChannelHandler)
 
 	// 3. GET /v1/communication/channels/{id} — Channel info (budget, duration, milestone count, member count)
@@ -86,9 +95,14 @@ func RegisterCommunicationRoutes(
 		Summary:     "Mute or unmute channel",
 		Description: "Updates notification mute preference for the authenticated user in this channel.",
 		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.MuteChannelRequest{Muted: true},
+				},
+			},
+		},
 	}, channelCtrl.MuteChannelHandler)
-
-	
 
 	// 6. GET /v1/communication/channels/{id}/messages — Get message history (paginated, cursor-based)
 	huma.Register(api, huma.Operation{
@@ -112,6 +126,16 @@ func RegisterCommunicationRoutes(
 		Summary:     "Send message",
 		Description: "Persists a new chat message to PostgreSQL and publishes in real time to Centrifugo for connected clients.",
 		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.SendMessageRequest{
+						ContentText: "Hello team, here is the updated plan.",
+						MessageType: "text",
+					},
+				},
+			},
+		},
 	}, messageCtrl.SendMessageHandler)
 
 	// 8. PATCH /v1/communication/channels/{id}/messages/{msg_id} — Edit message (within 5-minute window)
@@ -124,6 +148,13 @@ func RegisterCommunicationRoutes(
 		Summary:     "Edit message (within 5-minute window)",
 		Description: "Allows the author to edit message content within 5 minutes of sending. Stores original in metadata for audit continuity.",
 		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.EditMessageRequest{ContentText: "Hello team, updated plan with revisions."},
+				},
+			},
+		},
 	}, messageCtrl.EditMessageHandler)
 
 	// 9. DELETE /v1/communication/channels/{id}/messages/{msg_id} — Delete message (soft delete, tombstone)
@@ -138,8 +169,6 @@ func RegisterCommunicationRoutes(
 		Middlewares: authMw,
 	}, messageCtrl.DeleteMessageHandler)
 
-
-
 	// 10. POST /v1/communication/channels/{id}/files — Upload file to channel (pdf,xml,docs,.md)
 	huma.Register(api, huma.Operation{
 		Security:    sec,
@@ -152,8 +181,6 @@ func RegisterCommunicationRoutes(
 		Middlewares: authMw,
 	}, fileCtrl.UploadFileHandler)
 
-
-
 	// 11. POST /v1/communication/channels/{id}/messages/{msg_id}/reactions — Add reaction
 	huma.Register(api, huma.Operation{
 		Security:    sec,
@@ -164,6 +191,13 @@ func RegisterCommunicationRoutes(
 		Summary:     "Add reaction to message",
 		Description: "Adds an emoji reaction to a message. Enforces unique constraint per message per user per emoji.",
 		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.AddReactionRequest{Emoji: "🚀"},
+				},
+			},
+		},
 	}, reactionCtrl.AddReactionHandler)
 
 	// 12. DELETE /v1/communication/channels/{id}/messages/{msg_id}/reactions/{reaction_id} — Remove reaction
@@ -177,7 +211,6 @@ func RegisterCommunicationRoutes(
 		Description: "Removes an existing emoji reaction added by the authenticated user.",
 		Middlewares: authMw,
 	}, reactionCtrl.RemoveReactionHandler)
-
 
 	// 13. POST /v1/communication/channels/{id}/messages/{msg_id}/pin — Pin message
 	huma.Register(api, huma.Operation{
@@ -215,8 +248,6 @@ func RegisterCommunicationRoutes(
 		Middlewares: authMw,
 	}, pinCtrl.ListPinnedMessagesHandler)
 
-
-
 	// 16. GET /v1/communication/search?q= — Search messages (channel-scoped or global)
 	huma.Register(api, huma.Operation{
 		Security:    sec,
@@ -228,7 +259,6 @@ func RegisterCommunicationRoutes(
 		Description: "Performs full-text keyword search across messages strictly scoped to channels the requester is a member of.",
 		Middlewares: authMw,
 	}, searchCtrl.SearchMessagesHandler)
-
 
 	// 17. GET /v1/communication/token — Issue Centrifugo connection JWT
 	huma.Register(api, huma.Operation{
@@ -250,6 +280,15 @@ func RegisterCommunicationRoutes(
 		Tags:        tags,
 		Summary:     "Centrifugo subscribe proxy verification",
 		Description: "Internal proxy endpoint called by Centrifugo to verify channel membership before allowing client subscription.",
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.CentrifugoSubscribeProxyRequest{
+						User:    "123e4567-e89b-12d3-a456-426614174000",
+						Channel: "quest-123e4567-e89b-12d3-a456-426614174000",
+					},
+				},
+			},
+		},
 	}, centrifugoCtrl.CentrifugoSubscribeProxyHandler)
 }
-

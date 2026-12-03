@@ -394,6 +394,7 @@ func (s *MilestoneReleaseService) ReleaseMilestone(
 		WalletAvailableBalanceMinor: walletAfter,
 		WalletPendingBalanceMinor:   walletPendingAfter,
 		ReleasedAt:                  time.Now(),
+		NextUnfundedMilestoneID:     s.nextUnfundedMilestoneID(questUUID),
 		Message:                     "Milestone released. Funds are held as pending until the quest is completed.",
 	}, nil
 }
@@ -564,8 +565,20 @@ func (s *MilestoneReleaseService) buildReleaseResponseFromExisting(
 		WalletAvailableBalanceMinor: walletBalance,
 		WalletPendingBalanceMinor:   walletPending,
 		ReleasedAt:                  releasedAt,
+		NextUnfundedMilestoneID:     s.nextUnfundedMilestoneID(questUUID),
 		Message:                     "Milestone already released (idempotent)",
 	}, nil
+}
+
+// nextUnfundedMilestoneID returns the next milestone awaiting escrow funding
+// (status agreed), or nil when none remains.
+func (s *MilestoneReleaseService) nextUnfundedMilestoneID(questID uuid.UUID) *string {
+	next, err := s.milestoneRepo.FindNextUnfunded(questID)
+	if err != nil || next == nil {
+		return nil
+	}
+	id := next.ID.String()
+	return &id
 }
 
 // toMilestoneDetailResponse — simple helper for milestone response without revisions.

@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"mime/multipart"
 	"os"
+	"path/filepath"
+	"strings"
 	"techguild-backend/apperrors"
+	"time"
 
 	"github.com/cloudinary/cloudinary-go/v2"
 	"github.com/cloudinary/cloudinary-go/v2/api/uploader"
@@ -149,6 +152,40 @@ func UploadVerificationDocument(file multipart.File, filename string) (string, e
 		Folder:   "verification_documents",
 	})
 
+	if err != nil {
+		return "", err
+	}
+
+	return resp.SecureURL, nil
+}
+
+// UploadDeliverableToCloudinary uploads a solo-freelancer deliverable (xlsx,
+// xls, docx, doc, pdf, zip, or image) to Cloudinary as a raw asset and returns
+// the secure URL. The accepted set is validated by extension; a nanosecond
+// prefix on the public id keeps repeat uploads of one file name from clobbering.
+func UploadDeliverableToCloudinary(file multipart.File, filename string) (string, error) {
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".xlsx", ".xls", ".docx", ".doc", ".pdf", ".zip",
+		".jpeg", ".jpg", ".png", ".webp", ".gif":
+		// supported
+	default:
+		return "", fmt.Errorf("%w: unsupported deliverable extension %q", apperrors.ErrInvalidFileType, ext)
+	}
+
+	cld, err := getCloudinaryClient()
+	if err != nil {
+		return "", err
+	}
+
+	ctx := context.Background()
+	publicID := fmt.Sprintf("%d_%s", time.Now().UnixNano(), filename)
+
+	resp, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{
+		PublicID:     publicID,
+		Folder:       "deliverables",
+		ResourceType: "raw",
+	})
 	if err != nil {
 		return "", err
 	}
