@@ -201,5 +201,22 @@ var (
 	ErrWebhookUnknownProvider        = errors.New("webhook provider not registered")
 )
 
+// Solo Freelancer Task Management (freelancer/task-management/*) sentinels.
+var (
+	ErrFreelancerTMDForbidden         = errors.New("forbidden: you are not the assigned solo freelancer for this quest")
+	ErrFreelancerTMDInvalidFile       = errors.New("unsupported deliverable file type")
+	ErrFreelancerTMDInvalidPackage    = errors.New("export package is not valid for this milestone")
+	ErrFreelancerTMDInvalidState      = errors.New("milestone is not in a state that accepts work submission")
+	ErrFreelancerTMDMilestoneNotFound = errors.New("milestone not found")
+	ErrFreelancerTMDNoDeliverable     = errors.New("provide a package, external link, or media url")
+	ErrFreelancerTMDQuestNotFound     = errors.New("quest not found")
+)
+
+// Questboard milestone lifecycle sentinels.
+var (
+	ErrQMSCancelApprovalConflict = errors.New("milestone approval cannot be cancelled after escrow funding or work has started")
+	ErrQMSInvalidAttachment      = errors.New("attachment_urls must be up to 5 valid https URLs")
+)
+
 var _ = errors.New
 var _ = fmt.Errorf

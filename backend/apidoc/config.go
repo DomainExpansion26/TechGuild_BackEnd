@@ -2,9 +2,23 @@ package routes
 
 import (
 	"os"
+	"reflect"
 
 	"github.com/danielgtaylor/huma/v2"
 )
+
+// schemaNamer keeps the existing modules' component names unchanged and
+// prefixes ChatSystem (techguild-chat/dto) types. Huma names components after
+// the bare Go type, so generic chat DTOs such as MessageResponse would
+// otherwise collide with commondto.MessageResponse and panic during
+// registration.
+func schemaNamer(t reflect.Type, hint string) string {
+	name := huma.DefaultSchemaNamer(t, hint)
+	if t.PkgPath() == "techguild-chat/dto" {
+		return "Chat" + name
+	}
+	return name
+}
 
 // APIConfig returns the Huma configuration shared by the server and by the
 // OpenAPI/Postman contract tests. It is pure apart from reading
@@ -20,6 +34,7 @@ func APIConfig() huma.Config {
 	apiConfig.Servers = []*huma.Server{{URL: publicURL}}
 
 	apiConfig.Components = &huma.Components{
+		Schemas: huma.NewMapRegistry("#/components/schemas/", schemaNamer),
 		SecuritySchemes: map[string]*huma.SecurityScheme{
 			"BearerAuth": {
 				Type:         "http",
@@ -72,6 +87,10 @@ func APIConfig() huma.Config {
 			{
 				"name": "Admin",
 				"tags": []string{"Admin / Verification"},
+			},
+			{
+				"name": "Communication",
+				"tags": []string{"Communication"},
 			},
 		},
 	}

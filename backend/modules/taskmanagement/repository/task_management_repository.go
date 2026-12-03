@@ -16,7 +16,7 @@ import (
 // has not actually moved. The service layer maps it onto its own public sentinel.
 
 type TaskManagementRepository interface {
-	GetClientActiveQuests(clientID uuid.UUID) ([]models.Quest, error)
+	GetClientActiveQuests(clientID uuid.UUID, statuses []string) ([]models.Quest, error)
 	GetQuestByIDAndClient(questID, clientID uuid.UUID) (*models.Quest, error)
 	GetMilestoneByID(milestoneID uuid.UUID) (*models.QuestMilestone, error)
 	GetMilestoneWithQuest(milestoneID uuid.UUID) (*models.QuestMilestone, *models.Quest, error)
@@ -27,7 +27,7 @@ type TaskManagementRepository interface {
 	UpdateQuestStatus(questID uuid.UUID, status models.QuestStatus) error
 	CreateQuestReview(review *models.QuestReview) error
 	CreateActivity(activity *models.QuestActivity) error
-	GetActivitiesByQuestID(questID uuid.UUID, limit, offset int) ([]models.QuestActivity, int64, error)
+	GetActivitiesByQuestID(questID uuid.UUID, since *time.Time, limit, offset int) ([]models.QuestActivity, int64, error)
 	GetRecentActivities(questID uuid.UUID, limit int) ([]models.QuestActivity, error)
 	GetMetrics(clientID uuid.UUID, questID *uuid.UUID) (taskmanagementdto.TaskManagementMetricsResponse, error)
 	CreateTask(task *models.Task) error
@@ -37,6 +37,8 @@ type TaskManagementRepository interface {
 	UpdateTaskStatus(taskID uuid.UUID, status models.TaskStatus) error
 	GetQuestByID(questID uuid.UUID) (*models.Quest, error)
 	VerifyQuestFullySettled(questID uuid.UUID) error
+	CountAttachmentsByMilestone(questID uuid.UUID) (map[uuid.UUID]int64, error)
+	ClientVerified(userID uuid.UUID) (bool, error)
 }
 
 type taskManagementRepository struct {
@@ -51,15 +53,20 @@ func NewTaskManagementRepositoryWithDB(db *gorm.DB) TaskManagementRepository {
 	return &taskManagementRepository{db: db}
 }
 
-func (r *taskManagementRepository) GetClientActiveQuests(clientID uuid.UUID) ([]models.Quest, error) {
+// GetClientActiveQuests returns the caller's quests in the given status set,
+// newest first (created_at DESC). An empty status set means "all".
+func (r *taskManagementRepository) GetClientActiveQuests(clientID uuid.UUID, statuses []string) ([]models.Quest, error) {
 	var quests []models.Quest
-	err := r.db.
+	q := r.db.
+		Preload("Milestones", func(db *gorm.DB) *gorm.DB { return db.Order("order_index ASC") }).
 		Preload("Milestones.Tasks").
 		Preload("AssignedFreelancer").
-		Where("client_id = ? AND status IN (?, ?)", clientID, models.QuestStatusInProgress, models.QuestStatusCompleted).
-		Order("updated_at DESC").
-		Find(&quests).Error
-
+		Preload("AcceptedParty").
+		Where("client_id = ?", clientID)
+	if len(statuses) > 0 {
+		q = q.Where("status IN ?", statuses)
+	}
+	err := q.Order("created_at DESC").Find(&quests).Error
 	return quests, err
 }
 
@@ -165,11 +172,14 @@ func (r *taskManagementRepository) CreateActivity(activity *models.QuestActivity
 	return r.db.Create(activity).Error
 }
 
-func (r *taskManagementRepository) GetActivitiesByQuestID(questID uuid.UUID, limit, offset int) ([]models.QuestActivity, int64, error) {
+func (r *taskManagementRepository) GetActivitiesByQuestID(questID uuid.UUID, since *time.Time, limit, offset int) ([]models.QuestActivity, int64, error) {
 	var activities []models.QuestActivity
 	var total int64
 
 	db := r.db.Model(&models.QuestActivity{}).Where("quest_id = ?", questID)
+	if since != nil {
+		db = db.Where("created_at >= ?", *since)
+	}
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -193,69 +203,137 @@ func (r *taskManagementRepository) GetRecentActivities(questID uuid.UUID, limit 
 	return activities, err
 }
 
+// GetMetrics computes the five KPI cards. Every metric is scoped to
+// quests.client_id = caller (optionally one quest) and ignores cancelled
+// milestones so the cards match the dashboard donut.
 func (r *taskManagementRepository) GetMetrics(clientID uuid.UUID, questID *uuid.UUID) (taskmanagementdto.TaskManagementMetricsResponse, error) {
 	var metrics taskmanagementdto.TaskManagementMetricsResponse
 
-	// 1. Active Quests
+	scopedQuest := func() *gorm.DB {
+		q := r.db.Model(&models.Quest{}).Where("client_id = ?", clientID)
+		if questID != nil && *questID != uuid.Nil {
+			q = q.Where("id = ?", *questID)
+		}
+		return q
+	}
+
+	// 1. Active Quests — strictly in_progress so completed quests never inflate
+	// the card or the multi-quest banner count.
 	var activeQuestsCount int64
-	if err := r.db.Model(&models.Quest{}).
-		Where("client_id = ? AND status = ?", clientID, models.QuestStatusInProgress).
-		Count(&activeQuestsCount).Error; err != nil {
+	if err := scopedQuest().Where("status = ?", models.QuestStatusInProgress).Count(&activeQuestsCount).Error; err != nil {
 		return metrics, err
 	}
 	metrics.ActiveQuests = int(activeQuestsCount)
 
 	// 2. Completed Quests
 	var completedQuestsCount int64
-	if err := r.db.Model(&models.Quest{}).
-		Where("client_id = ? AND status = ?", clientID, models.QuestStatusCompleted).
-		Count(&completedQuestsCount).Error; err != nil {
+	if err := scopedQuest().Where("status = ?", models.QuestStatusCompleted).Count(&completedQuestsCount).Error; err != nil {
 		return metrics, err
 	}
 	metrics.CompletedQuests = int(completedQuestsCount)
 
-	milestoneQuery := r.db.Model(&models.QuestMilestone{}).
-		Joins("JOIN quests ON quests.id = quest_milestones.quest_id").
-		Where("quests.client_id = ? AND quests.status IN (?, ?)", clientID, models.QuestStatusInProgress, models.QuestStatusCompleted)
-
-	taskQuery := r.db.Model(&models.Task{}).
-		Joins("JOIN quests ON quests.id = tasks.quest_id").
-		Where("quests.client_id = ? AND quests.status IN (?, ?)", clientID, models.QuestStatusInProgress, models.QuestStatusCompleted)
-
-	if questID != nil && *questID != uuid.Nil {
-		milestoneQuery = milestoneQuery.Where("quests.id = ?", *questID)
-		taskQuery = taskQuery.Where("quests.id = ?", *questID)
+	// Milestone/task scope: the client's engaged quests, minus cancelled milestones.
+	milestoneScope := func() *gorm.DB {
+		q := r.db.Model(&models.QuestMilestone{}).
+			Joins("JOIN quests ON quests.id = quest_milestones.quest_id").
+			Where("quests.client_id = ? AND quests.status IN (?, ?)", clientID, models.QuestStatusInProgress, models.QuestStatusCompleted).
+			Where("quest_milestones.status <> ?", models.MilestoneStatusCancelled)
+		if questID != nil && *questID != uuid.Nil {
+			q = q.Where("quests.id = ?", *questID)
+		}
+		return q
+	}
+	taskScope := func() *gorm.DB {
+		q := r.db.Model(&models.Task{}).
+			Joins("JOIN quests ON quests.id = tasks.quest_id").
+			Joins("JOIN quest_milestones qm ON qm.id = tasks.milestone_id").
+			Where("quests.client_id = ? AND quests.status IN (?, ?)", clientID, models.QuestStatusInProgress, models.QuestStatusCompleted).
+			Where("qm.status <> ?", models.MilestoneStatusCancelled)
+		if questID != nil && *questID != uuid.Nil {
+			q = q.Where("quests.id = ?", *questID)
+		}
+		return q
 	}
 
-	// 3. Pending Reviews (submitted for release milestones)
+	// 3. Milestones — total non-cancelled milestones (matches dashboard donut).
+	var milestonesCount int64
+	if err := milestoneScope().Count(&milestonesCount).Error; err != nil {
+		return metrics, err
+	}
+	metrics.Milestones = int(milestonesCount)
+
+	// 4. Tasks — total actionable tasks under those milestones.
+	var tasksCount int64
+	if err := taskScope().Count(&tasksCount).Error; err != nil {
+		return metrics, err
+	}
+	metrics.Tasks = int(tasksCount)
+
+	// 5. Pending Reviews — milestones awaiting client action.
 	var pendingReviewsCount int64
-	if err := milestoneQuery.Session(&gorm.Session{}).
-		Where("quest_milestones.status = ?", models.MilestoneStatusSubmittedForRelease).
+	if err := milestoneScope().
+		Where("quest_milestones.status IN ?", []models.MilestoneStatus{
+			models.MilestoneStatusAwaitingClientReview,
+			models.MilestoneStatusSubmittedForRelease,
+		}).
 		Count(&pendingReviewsCount).Error; err != nil {
 		return metrics, err
 	}
 	metrics.PendingReviews = int(pendingReviewsCount)
 
-	// 4. Tasks In Progress
+	// 6. Tasks In Progress
 	var tasksInProgressCount int64
-	if err := taskQuery.Session(&gorm.Session{}).
+	if err := taskScope().
 		Where("tasks.status = ?", models.TaskStatusInProgress).
 		Count(&tasksInProgressCount).Error; err != nil {
 		return metrics, err
 	}
 	metrics.TasksInProgress = int(tasksInProgressCount)
 
-	// 5. Upcoming Deadlines
+	// 7. Upcoming Deadlines — unreleased milestones due within 7 days OR overdue.
 	var upcomingDeadlinesCount int64
-	now := time.Now()
-	if err := milestoneQuery.Session(&gorm.Session{}).
-		Where("quest_milestones.due_date >= ? AND quest_milestones.status != ?", now, models.MilestoneStatusReleased).
+	cutoff := time.Now().AddDate(0, 0, 7)
+	if err := milestoneScope().
+		Where("quest_milestones.due_date IS NOT NULL AND quest_milestones.due_date <= ? AND quest_milestones.status <> ?",
+			cutoff, models.MilestoneStatusReleased).
 		Count(&upcomingDeadlinesCount).Error; err != nil {
 		return metrics, err
 	}
 	metrics.UpcomingDeadlines = int(upcomingDeadlinesCount)
 
 	return metrics, nil
+}
+
+// CountAttachmentsByMilestone returns deliverable counts per milestone for a
+// quest so the milestones table can show the "View File" eye icon without N+1.
+func (r *taskManagementRepository) CountAttachmentsByMilestone(questID uuid.UUID) (map[uuid.UUID]int64, error) {
+	type attachmentCount struct {
+		MilestoneID uuid.UUID
+		Count       int64
+	}
+	var rows []attachmentCount
+	err := r.db.Model(&models.MilestoneAttachment{}).
+		Select("milestone_id, COUNT(*) AS count").
+		Where("quest_id = ?", questID).
+		Group("milestone_id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]int64, len(rows))
+	for _, row := range rows {
+		out[row.MilestoneID] = row.Count
+	}
+	return out, nil
+}
+
+// ClientVerified reports whether the user holds an approved KYC record.
+func (r *taskManagementRepository) ClientVerified(userID uuid.UUID) (bool, error) {
+	var count int64
+	err := r.db.Table("verification_records").
+		Where("user_id = ? AND status = ?", userID, models.VerificationApproved).
+		Count(&count).Error
+	return count > 0, err
 }
 
 func (r *taskManagementRepository) CreateTask(task *models.Task) error {
