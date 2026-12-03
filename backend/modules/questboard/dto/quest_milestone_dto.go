@@ -127,7 +127,9 @@ type ApproveMilestoneOutput struct {
 
 type RequestMilestoneRevisionBody struct {
 	Note          string `json:"note" required:"true" minLength:"5" maxLength:"2000" example:"Please adjust the color scheme to match brand guidelines"`
-	AttachmentURL string `json:"attachment_url,omitempty" format:"uri" maxLength:"2048" example:"https://cdn.techguild.in/reviews/milestone-1-revision-notes.pdf"`
+	AttachmentURL string `json:"attachment_url,omitempty" format:"uri" maxLength:"2048" example:"https://cdn.techguild.in/reviews/milestone-1-revision-notes.pdf" doc:"Legacy single reference URL"`
+	// Reference screenshots from the Request For Revision modal (SVG/PNG/JPG).
+	AttachmentURLs []string `json:"attachment_urls,omitempty" maxItems:"5" doc:"Up to 5 https reference image URLs"`
 }
 
 type RequestMilestoneRevisionInput struct {
@@ -137,6 +139,24 @@ type RequestMilestoneRevisionInput struct {
 }
 
 type RequestMilestoneRevisionOutput struct {
+	Body MilestoneDetailResponse
+}
+
+// ============================================================
+// CLIENT — Cancel milestone approval before escrow funding
+// ============================================================
+
+type CancelMilestoneApprovalBody struct {
+	Reason string `json:"reason,omitempty" maxLength:"2000" example:"Scope changed before funding"`
+}
+
+type CancelMilestoneApprovalInput struct {
+	QuestID     string `path:"id" format:"uuid" doc:"Quest ID"`
+	MilestoneID string `path:"milestone_id" format:"uuid" doc:"Milestone ID"`
+	Body        CancelMilestoneApprovalBody
+}
+
+type CancelMilestoneApprovalOutput struct {
 	Body MilestoneDetailResponse
 }
 
@@ -186,6 +206,7 @@ type RevisionItem struct {
 	AmountMinorSnapshot int64     `json:"amount_minor_snapshot,omitempty" example:"2500000" doc:"Amount in paise (minor units). 2500000 = ₹25,000.00 INR"`
 	Note                string    `json:"note,omitempty"`
 	AttachmentURL       string    `json:"attachment_url,omitempty"`
+	AttachmentURLs      []string  `json:"attachment_urls,omitempty"`
 	RoundNumber         int       `json:"round_number"`
 	CreatedAt           time.Time `json:"created_at"`
 }
@@ -253,6 +274,10 @@ type MilestoneDetailResponse struct {
 	AgreedAt   *time.Time `json:"agreed_at,omitempty"`
 	FundedAt   *time.Time `json:"funded_at,omitempty"`
 	ReleasedAt *time.Time `json:"released_at,omitempty"`
+
+	// Next milestone (lowest order_index) in "agreed" state awaiting escrow
+	// funding; lets the client success modal deep-link to the payment page.
+	NextUnfundedMilestoneID *string `json:"next_unfunded_milestone_id,omitempty" format:"uuid"`
 
 	Tasks     []MilestoneTaskSummary `json:"tasks"`
 	Revisions []RevisionItem         `json:"revisions,omitempty"`

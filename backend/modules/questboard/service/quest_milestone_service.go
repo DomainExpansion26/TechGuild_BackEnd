@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"techguild-backend/utils"
 
 	"github.com/google/uuid"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -40,6 +42,7 @@ type QuestMilestoneService interface {
 	// Client actions
 	ApproveMilestone(userID, questIDStr, milestoneIDStr string, req questboarddto.ApproveMilestoneBody) (*questboarddto.MilestoneDetailResponse, error)
 	RequestRevision(userID, questIDStr, milestoneIDStr string, req questboarddto.RequestMilestoneRevisionBody) (*questboarddto.MilestoneDetailResponse, error)
+	CancelApproval(userID, questIDStr, milestoneIDStr string, req questboarddto.CancelMilestoneApprovalBody) (*questboarddto.MilestoneDetailResponse, error)
 
 	// Read
 	GetMilestone(userID, questIDStr, milestoneIDStr string) (*questboarddto.MilestoneDetailResponse, error)
@@ -539,6 +542,11 @@ func (s *questMilestoneService) ApproveMilestone(
 	milestone.Status = models.MilestoneStatusAgreed
 	milestone.AgreedAt = &now
 	resp := s.toDetailResponse(milestone, nil)
+	// Deep-link the client success modal to the next milestone awaiting funding.
+	if next, nerr := s.milestoneRepo.FindNextUnfunded(questUUID); nerr == nil && next != nil {
+		nextID := next.ID.String()
+		resp.NextUnfundedMilestoneID = &nextID
+	}
 	return &resp, nil
 }
 
@@ -585,16 +593,34 @@ func (s *questMilestoneService) RequestRevision(
 		return nil, apperrors.ErrQMSMilestoneNotFound
 	}
 
-	if milestone.Status != models.MilestoneStatusAwaitingClientReview {
+	// Pre-work review rejects back to revision_requested; post-delivery review
+	// rejects back to work_in_progress so the freelancer can re-submit work
+	// (work_in_progress -> submitted_for_release -> release).
+	var targetStatus models.MilestoneStatus
+	switch milestone.Status {
+	case models.MilestoneStatusAwaitingClientReview:
+		targetStatus = models.MilestoneStatusRevisionRequested
+	case models.MilestoneStatusSubmittedForRelease:
+		targetStatus = models.MilestoneStatusWorkInProgress
+	default:
 		return nil, apperrors.ErrQMSInvalidState
+	}
+
+	attachmentURLs, err := normalizeAttachmentURLs(req.AttachmentURL, req.AttachmentURLs)
+	if err != nil {
+		return nil, err
 	}
 
 	// Atomic: create revision entry + update milestone status + increment count
 	err = s.milestoneRepo.WithTransaction(func(txRepo questboardrepo.QuestMilestoneRepository) error {
-		// Get next round number
 		maxRound, err := txRepo.GetMaxRevisionRound(milestone.ID)
 		if err != nil {
 			return err
+		}
+
+		firstURL := ""
+		if len(attachmentURLs) > 0 {
+			firstURL = attachmentURLs[0]
 		}
 
 		rev := &models.MilestoneRevision{
@@ -604,16 +630,16 @@ func (s *questMilestoneService) RequestRevision(
 			DescriptionSnapshot: milestone.Description,
 			AmountMinorSnapshot: milestone.AmountMinor,
 			Note:                note,
-			AttachmentURL:       req.AttachmentURL,
+			AttachmentURL:       firstURL,
+			AttachmentURLs:      encodeAttachmentURLs(attachmentURLs),
 			RoundNumber:         maxRound + 1,
 		}
 		if err := txRepo.CreateRevision(rev); err != nil {
 			return err
 		}
 
-		// Update milestone fields
 		now := time.Now()
-		milestone.Status = models.MilestoneStatusRevisionRequested
+		milestone.Status = targetStatus
 		milestone.RevisionCount = maxRound + 1
 		milestone.LastRevisionAt = &now
 		milestone.ClientFeedback = note
@@ -633,6 +659,79 @@ func (s *questMilestoneService) RequestRevision(
 		Description: note,
 	})
 
+	resp := s.toDetailResponse(milestone, nil)
+	return &resp, nil
+}
+
+// ============================================================
+// 7b. CANCEL MILESTONE APPROVAL (client, pre-funding)
+// agreed -> awaiting_client_review
+// ============================================================
+
+func (s *questMilestoneService) CancelApproval(
+	userID, questIDStr, milestoneIDStr string,
+	req questboarddto.CancelMilestoneApprovalBody,
+) (*questboarddto.MilestoneDetailResponse, error) {
+
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, apperrors.ErrInvalidUserID
+	}
+	questUUID, err := uuid.Parse(questIDStr)
+	if err != nil {
+		return nil, apperrors.ErrQMSQuestNotFound
+	}
+	milestoneUUID, err := uuid.Parse(milestoneIDStr)
+	if err != nil {
+		return nil, apperrors.ErrQMSMilestoneNotFound
+	}
+
+	quest, err := s.questRepo.FindByID(questUUID)
+	if err != nil {
+		return nil, apperrors.ErrQMSQuestNotFound
+	}
+	if quest.ClientID != userUUID {
+		return nil, apperrors.ErrQMSNotQuestClient
+	}
+
+	milestone, err := s.milestoneRepo.FindByID(milestoneUUID)
+	if err != nil {
+		return nil, apperrors.ErrQMSMilestoneNotFound
+	}
+	if milestone.QuestID != questUUID {
+		return nil, apperrors.ErrQMSMilestoneNotFound
+	}
+
+	// Only the approved-but-unfunded state can be cancelled. "agreed" is the
+	// post-approval pre-escrow state; funded/work_in_progress means money has
+	// already moved.
+	if milestone.Status != models.MilestoneStatusAgreed {
+		return nil, apperrors.ErrQMSCancelApprovalConflict
+	}
+
+	ok, err := s.milestoneRepo.UpdateStatusCAS(
+		milestone.ID,
+		models.MilestoneStatusAgreed,
+		models.MilestoneStatusAwaitingClientReview,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, apperrors.ErrQMSCancelApprovalConflict
+	}
+
+	_ = s.activityRepo.CreateActivity(&models.QuestActivity{
+		QuestID:     questUUID,
+		MilestoneID: &milestone.ID,
+		ActorID:     userUUID,
+		ActionType:  models.ActivityMilestoneApprovalCancelled,
+		Title:       fmt.Sprintf("Milestone '%s' Approval Cancelled", milestone.Title),
+		Description: strings.TrimSpace(req.Reason),
+	})
+
+	milestone.Status = models.MilestoneStatusAwaitingClientReview
+	milestone.AgreedAt = nil
 	resp := s.toDetailResponse(milestone, nil)
 	return &resp, nil
 }
@@ -885,6 +984,7 @@ func (s *questMilestoneService) toDetailResponse(
 				AmountMinorSnapshot: r.AmountMinorSnapshot,
 				Note:                r.Note,
 				AttachmentURL:       r.AttachmentURL,
+				AttachmentURLs:      decodeAttachmentURLs(r.AttachmentURLs),
 				RoundNumber:         r.RoundNumber,
 				CreatedAt:           r.CreatedAt,
 			})
@@ -893,6 +993,63 @@ func (s *questMilestoneService) toDetailResponse(
 	}
 
 	return resp
+}
+
+// normalizeAttachmentURLs merges the legacy single URL with the new list,
+// validates each is an https URL, dedupes, and caps at 5.
+func normalizeAttachmentURLs(single string, many []string) ([]string, error) {
+	out := make([]string, 0, len(many)+1)
+	seen := make(map[string]struct{}, len(many)+1)
+	add := func(raw string) error {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return nil
+		}
+		if !strings.HasPrefix(u, "https://") || len(u) > 2048 {
+			return apperrors.ErrQMSInvalidAttachment
+		}
+		if _, dup := seen[u]; dup {
+			return nil
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+		return nil
+	}
+	if err := add(single); err != nil {
+		return nil, err
+	}
+	for _, u := range many {
+		if err := add(u); err != nil {
+			return nil, err
+		}
+	}
+	if len(out) > 5 {
+		return nil, apperrors.ErrQMSInvalidAttachment
+	}
+	return out, nil
+}
+
+func encodeAttachmentURLs(urls []string) datatypes.JSON {
+	if urls == nil {
+		urls = []string{}
+	}
+	b, err := json.Marshal(urls)
+	if err != nil {
+		return datatypes.JSON([]byte("[]"))
+	}
+	return datatypes.JSON(b)
+}
+
+func decodeAttachmentURLs(raw datatypes.JSON) []string {
+	out := []string{}
+	if len(raw) == 0 {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out == nil {
+		out = []string{}
+	}
+	return out
 }
 
 // ============================================================

@@ -70,6 +70,9 @@ type ReleaseMilestoneResponse struct {
 
 	ReleasedAt time.Time `json:"released_at"`
 
+	// Next milestone awaiting escrow funding (deep-link for the success modal).
+	NextUnfundedMilestoneID *string `json:"next_unfunded_milestone_id,omitempty" format:"uuid"`
+
 	Message string `json:"message" example:"Milestone released. Funds credited to freelancer wallet."`
 }
 

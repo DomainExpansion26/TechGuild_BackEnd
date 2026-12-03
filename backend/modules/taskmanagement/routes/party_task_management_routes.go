@@ -12,9 +12,9 @@ import (
 	"techguild-backend/utils"
 )
 
-// RegisterPartyTaskManagementRoutes registers the freelancer/party-side task
-// management (TMD) routes. Authorization is enforced in the service layer:
-// clients, the team lead, and active party members each get different rights.
+// RegisterPartyTaskManagementRoutes registers the party-side task management
+// (TMD) routes. Authorization is enforced in the service layer: clients, the
+// team lead, and active party members each get different rights.
 func RegisterPartyTaskManagementRoutes(api huma.API) {
 	authMw := huma.Middlewares{
 		middleware.AuthMiddlewareHuma(api),

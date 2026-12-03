@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -22,7 +23,10 @@ type MilestoneRevision struct {
 
 	Note          string `gorm:"type:text"`
 	AttachmentURL string `gorm:"type:text"`
-	RoundNumber   int    `gorm:"not null;default:1"`
+	// AttachmentURLs stores every reference image/screenshot for the round
+	// (up to 5); AttachmentURL keeps the first for legacy readers.
+	AttachmentURLs datatypes.JSON `gorm:"type:jsonb"`
+	RoundNumber    int            `gorm:"not null;default:1"`
 
 	CreatedAt time.Time
 }

@@ -2,8 +2,6 @@ module techguild-chat
 
 go 1.26.4
 
-replace techguild-backend => ../backend
-
 require (
 	github.com/danielgtaylor/huma/v2 v2.40.0
 	github.com/gin-gonic/gin v1.12.0

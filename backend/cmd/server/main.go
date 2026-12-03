@@ -30,6 +30,11 @@ import (
 	walletrt "techguild-backend/modules/wallet/routes"
 	walletsvc "techguild-backend/modules/wallet/service"
 
+	chatconfig "techguild-chat/config"
+	chatctl "techguild-chat/controllers"
+	chatroutes "techguild-chat/routes"
+	chatsvc "techguild-chat/services"
+
 	"github.com/danielgtaylor/huma/v2/adapters/humagin"
 	"github.com/gin-gonic/gin"
 
@@ -170,6 +175,31 @@ func main() {
 	webhookController := paymentsctl.NewWebhookController(webhookService)
 
 	// --------------------------------------------------
+	// ChatSystem (techguild-chat) — real-time communication
+	// --------------------------------------------------
+
+	chatCfg, err := chatconfig.LoadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	centrifugoService := chatsvc.NewCentrifugoService(chatCfg, postgres.DB)
+	channelService := chatsvc.NewChannelService(postgres.DB, centrifugoService)
+	messageService := chatsvc.NewMessageService(postgres.DB, centrifugoService)
+	fileService := chatsvc.NewFileService(chatCfg, postgres.DB, centrifugoService)
+	reactionService := chatsvc.NewReactionService(postgres.DB, centrifugoService)
+	pinService := chatsvc.NewPinService(postgres.DB, centrifugoService)
+	searchService := chatsvc.NewSearchService(postgres.DB)
+
+	channelController := chatctl.NewChannelController(channelService)
+	messageController := chatctl.NewMessageController(messageService)
+	fileController := chatctl.NewFileController(fileService)
+	reactionController := chatctl.NewReactionController(reactionService)
+	pinController := chatctl.NewPinController(pinService)
+	searchController := chatctl.NewSearchController(searchService)
+	centrifugoController := chatctl.NewCentrifugoController(chatCfg, centrifugoService)
+
+	// --------------------------------------------------
 	// Other controllers
 	// --------------------------------------------------
 
@@ -203,6 +233,7 @@ func main() {
 	questboardrt.RegisterQuestMilestoneRoutes(api, questMilestoneController)
 	taskmanagementrt.RegisterMilestoneAttachmentRoutes(api)
 	taskmanagementrt.RegisterPartyTaskManagementRoutes(api)
+	taskmanagementrt.RegisterFreelancerTaskManagementRoutes(api)
 	paymentsrt.RegisterMilestoneFundingRoutes(api, milestoneFundingController)
 	paymentsrt.RegisterMilestoneReleaseRoutes(api, milestoneReleaseController)
 	walletrt.RegisterWalletRoutes(api, walletController)
@@ -213,6 +244,11 @@ func main() {
 	walletrt.RegisterPayoutMethodRoutes(api, payoutMethodController)
 
 	paymentsrt.RegisterWebhookRoutes(api, webhookController)
+
+	// ChatSystem (techguild-chat): 18 /v1/communication/* endpoints
+	chatroutes.RegisterCommunicationRoutes(api, postgres.RedisDB,
+		channelController, messageController, fileController,
+		reactionController, pinController, searchController, centrifugoController)
 
 	// -------- DISABLED (project-based, replaced by Quest flow) --------
 	// routes.RegisterContractRoutes(api)

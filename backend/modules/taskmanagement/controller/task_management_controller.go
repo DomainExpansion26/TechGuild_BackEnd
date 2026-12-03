@@ -65,7 +65,7 @@ func GetActiveQuestsHandler(ctx context.Context, input *taskmanagementdto.GetAct
 		return nil, huma.Error401Unauthorized("user is not authenticated")
 	}
 
-	res, err := defaultTMDController.service.GetActiveQuests(clientID)
+	res, err := defaultTMDController.service.GetActiveQuests(clientID, input.Status, input.Sort)
 	if err != nil {
 		return nil, mapTMDError(err)
 	}
@@ -218,7 +218,7 @@ func GetQuestActivitiesTMDHandler(ctx context.Context, input *taskmanagementdto.
 		return nil, huma.Error401Unauthorized("user is not authenticated")
 	}
 
-	res, err := defaultTMDController.service.GetQuestActivities(clientID, input.QuestID, input.Limit, input.Offset)
+	res, err := defaultTMDController.service.GetQuestActivities(clientID, input.QuestID, input.Days, input.Limit, input.Offset)
 	if err != nil {
 		return nil, mapTMDError(err)
 	}

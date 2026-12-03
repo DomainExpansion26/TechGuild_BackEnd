@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"techguild-backend/apperrors"
 	partyrepo "techguild-backend/modules/party/repository"
@@ -28,7 +29,7 @@ var ()
 
 type TaskManagementService interface {
 	GetMetrics(clientIDStr, questIDStr string) (*taskmanagementdto.TaskManagementMetricsResponse, error)
-	GetActiveQuests(clientIDStr string) (*taskmanagementdto.ActiveQuestsListResponse, error)
+	GetActiveQuests(clientIDStr, status, sortBy string) (*taskmanagementdto.ActiveQuestsListResponse, error)
 	GetQuestDashboard(clientIDStr, questIDStr string) (*taskmanagementdto.QuestDashboardResponse, error)
 	GetQuestMilestones(clientIDStr, questIDStr string) (*taskmanagementdto.QuestMilestonesTableResponse, error)
 	AddMilestone(clientIDStr, questIDStr string, req taskmanagementdto.AddMilestoneRequestBody) (*taskmanagementdto.AddMilestoneResponse, error)
@@ -38,7 +39,7 @@ type TaskManagementService interface {
 	CancelMilestoneApproval(clientIDStr, milestoneIDStr string, reason string) (*taskmanagementdto.CancelMilestoneApprovalTMDResponse, error)
 	ApproveQuest(clientIDStr, questIDStr string, req taskmanagementdto.ApproveQuestTMDRequestBody) (*taskmanagementdto.ApproveQuestTMDResponse, error)
 	CancelQuestApproval(clientIDStr, questIDStr string, reason string) (*taskmanagementdto.CancelQuestApprovalTMDResponse, error)
-	GetQuestActivities(clientIDStr, questIDStr string, limit, offset int) (*taskmanagementdto.QuestActivitiesTMDResponse, error)
+	GetQuestActivities(clientIDStr, questIDStr string, days, limit, offset int) (*taskmanagementdto.QuestActivitiesTMDResponse, error)
 	CreateMilestoneTask(clientIDStr, milestoneIDStr string, req taskmanagementdto.CreateMilestoneTaskRequestBody) (*taskmanagementdto.MilestoneTaskItem, error)
 	UpdateTaskStatus(clientIDStr, taskIDStr, statusStr string) (*taskmanagementdto.MilestoneTaskItem, error)
 }
@@ -83,40 +84,78 @@ func (s *taskManagementService) GetMetrics(clientIDStr, questIDStr string) (*tas
 	return &res, nil
 }
 
-// 2. GetActiveQuests
-func (s *taskManagementService) GetActiveQuests(clientIDStr string) (*taskmanagementdto.ActiveQuestsListResponse, error) {
+// 2. GetActiveQuests — single-quest card + Multi-Quest Table (status/sort).
+func (s *taskManagementService) GetActiveQuests(clientIDStr, status, sortBy string) (*taskmanagementdto.ActiveQuestsListResponse, error) {
 	clientUUID, err := uuid.Parse(clientIDStr)
 	if err != nil {
 		return nil, apperrors.ErrInvalidUserID
 	}
 
-	quests, err := s.repo.GetClientActiveQuests(clientUUID)
+	quests, err := s.repo.GetClientActiveQuests(clientUUID, clientQuestStatuses(status))
 	if err != nil {
 		return nil, err
 	}
 
+	// Due-date and priority ordering are derived fields, so they sort in Go.
+	switch sortBy {
+	case "due_soon":
+		sort.SliceStable(quests, func(i, j int) bool {
+			return questEnd(&quests[i]).Before(questEnd(&quests[j]))
+		})
+	case "priority":
+		sort.SliceStable(quests, func(i, j int) bool {
+			return priorityRank(&quests[i]) > priorityRank(&quests[j])
+		})
+	}
+
 	items := make([]taskmanagementdto.ActiveQuestSummaryItem, 0, len(quests))
-	for _, q := range quests {
-		progress := calculateQuestProgress(q.Milestones)
+	for i := range quests {
+		q := &quests[i]
+
+		total, completed := clientMilestoneTally(q.Milestones)
+		progress := 0
+		if total > 0 {
+			progress = int(math.Round((float64(completed) / float64(total)) * 100))
+		}
+
+		startStr := questStart(q).Format("2006-01-02")
+		endStr := questEnd(q).Format("2006-01-02")
+
+		assigneeName, assigneeType, assigneeVerified, aerr := s.questAssignee(q)
+		if aerr != nil {
+			return nil, aerr
+		}
 
 		var freelancer *taskmanagementdto.FreelancerSummary
 		if q.AssignedFreelancer != nil {
 			freelancer = &taskmanagementdto.FreelancerSummary{
 				ID:   q.AssignedFreelancer.ID.String(),
-				Name: q.AssignedFreelancer.FirstName + " " + q.AssignedFreelancer.LastName,
+				Name: displayName(q.AssignedFreelancer),
 				Role: "Freelancer",
 			}
 		}
 
 		items = append(items, taskmanagementdto.ActiveQuestSummaryItem{
+			QuestID:             q.ID.String(),
+			Title:               q.Title,
+			Priority:            questPriority(q),
+			StartsOn:            &startStr,
+			EndsOn:              &endStr,
+			DaysLeft:            daysUntil(questEnd(q)),
+			ProgressPercent:     progress,
+			MilestonesCompleted: completed,
+			MilestonesTotal:     total,
+			Status:              string(q.Status),
+			AssigneeName:        assigneeName,
+			AssigneeType:        assigneeType,
+			AssigneeVerified:    assigneeVerified,
+
 			ID:         q.ID.String(),
-			Title:      q.Title,
 			Category:   q.Category,
 			Budget:     utils.PaiseToRupees(q.BudgetMinor),
 			Currency:   "INR",
 			Freelancer: freelancer,
 			Progress:   progress,
-			Status:     string(q.Status),
 		})
 	}
 
@@ -143,43 +182,46 @@ func (s *taskManagementService) GetQuestDashboard(clientIDStr, questIDStr string
 		return nil, apperrors.ErrTMDQuestNotFound
 	}
 
-	totalMilestones := len(quest.Milestones)
-	completedMilestones := 0
-	inProgressMilestones := 0
-	pendingMilestones := 0
 	hasTasksCreated := false
-
+	allReleased := len(quest.Milestones) > 0
 	for _, m := range quest.Milestones {
 		if len(m.Tasks) > 0 {
 			hasTasksCreated = true
 		}
-		switch m.Status {
-		case models.MilestoneStatusReleased:
-			completedMilestones++
-		case models.MilestoneStatusWorkInProgress, models.MilestoneStatusSubmittedForRelease:
-			inProgressMilestones++
-		case models.MilestoneStatusDraft,
-			models.MilestoneStatusAwaitingClientReview,
-			models.MilestoneStatusRevisionRequested,
-			models.MilestoneStatusRevisionInProgress,
-			models.MilestoneStatusAgreed:
-			// Negotiation stages: not proposed yet, awaiting review, or being revised.
-			pendingMilestones++
-		default:
-			// funding_pending / funded (money in, work not started) plus
-			// disputed / cancelled / refund_* all read as "pending" to the client.
-			pendingMilestones++
+		if m.Status != models.MilestoneStatusReleased {
+			allReleased = false
 		}
 	}
 
+	// Donut buckets exclude cancelled milestones; approval still requires every
+	// milestone (cancelled included) to be released, preserving the old guard.
+	totalMilestones, completedMilestones, inProgressMilestones, pendingMilestones := clientMilestoneBuckets(quest.Milestones)
+
 	completionPercentage := 0
+	inProgressPercentage := 0
+	pendingPercentage := 0
 	if totalMilestones > 0 {
 		completionPercentage = int(math.Round((float64(completedMilestones) / float64(totalMilestones)) * 100))
+		inProgressPercentage = int(math.Round((float64(inProgressMilestones) / float64(totalMilestones)) * 100))
+		pendingPercentage = 100 - completionPercentage - inProgressPercentage
+		if pendingPercentage < 0 {
+			pendingPercentage = 0
+		}
 	}
 
-	canApproveQuest := totalMilestones > 0 &&
-		completedMilestones == totalMilestones &&
-		quest.Status == models.QuestStatusInProgress
+	canApproveQuest := allReleased && quest.Status == models.QuestStatusInProgress
+
+	bannerState := taskmanagementdto.QuestDashboardBannerState{
+		AwaitingFreelancerMilestones: totalMilestones == 0,
+		MilestonesSubmittedForReview: hasMilestoneStatus(quest.Milestones, models.MilestoneStatusAwaitingClientReview),
+		ApprovedTrackProgress: hasAnyMilestoneStatus(quest.Milestones,
+			models.MilestoneStatusAgreed,
+			models.MilestoneStatusFundingPending,
+			models.MilestoneStatusFunded,
+			models.MilestoneStatusWorkInProgress,
+			models.MilestoneStatusSubmittedForRelease,
+		),
+	}
 
 	currentStep := 1
 	if hasTasksCreated {
@@ -213,19 +255,35 @@ func (s *taskManagementService) GetQuestDashboard(clientIDStr, questIDStr string
 		})
 	}
 
+	assigneeName, assigneeType, assigneeVerified, err := s.questAssignee(quest)
+	if err != nil {
+		return nil, err
+	}
+
+	startStr := questStart(quest).Format("2006-01-02")
+	endStr := questEnd(quest).Format("2006-01-02")
+
 	return &taskmanagementdto.QuestDashboardResponse{
 		Quest: taskmanagementdto.QuestDashboardOverview{
-			ID:              quest.ID.String(),
-			Title:           quest.Title,
-			Category:        quest.Category,
-			Budget:          utils.PaiseToRupees(quest.BudgetMinor),
-			Currency:        "INR",
-			Status:          string(quest.Status),
-			Freelancer:      freelancer,
-			CurrentStep:     currentStep,
-			HasTasksCreated: hasTasksCreated,
-			CanApproveQuest: canApproveQuest,
-			OverallProgress: completionPercentage,
+			ID:               quest.ID.String(),
+			Title:            quest.Title,
+			Category:         quest.Category,
+			Budget:           utils.PaiseToRupees(quest.BudgetMinor),
+			Currency:         "INR",
+			Status:           string(quest.Status),
+			Priority:         questPriority(quest),
+			StartsOn:         &startStr,
+			EndsOn:           &endStr,
+			DaysLeft:         daysUntil(questEnd(quest)),
+			ProgressPercent:  completionPercentage,
+			AssigneeName:     assigneeName,
+			AssigneeType:     assigneeType,
+			AssigneeVerified: assigneeVerified,
+			Freelancer:       freelancer,
+			CurrentStep:      currentStep,
+			HasTasksCreated:  hasTasksCreated,
+			CanApproveQuest:  canApproveQuest,
+			OverallProgress:  completionPercentage,
 		},
 		MilestonesOverview: taskmanagementdto.MilestonesOverviewStats{
 			CompletionPercentage: completionPercentage,
@@ -233,7 +291,11 @@ func (s *taskManagementService) GetQuestDashboard(clientIDStr, questIDStr string
 			CompletedMilestones:  completedMilestones,
 			InProgressMilestones: inProgressMilestones,
 			PendingMilestones:    pendingMilestones,
+			CompletedPercentage:  completionPercentage,
+			InProgressPercentage: inProgressPercentage,
+			PendingPercentage:    pendingPercentage,
 		},
+		UIBannerState:           bannerState,
 		RecentActivitiesPreview: activityItems,
 	}, nil
 }
@@ -255,6 +317,11 @@ func (s *taskManagementService) GetQuestMilestones(clientIDStr, questIDStr strin
 		return nil, apperrors.ErrTMDQuestNotFound
 	}
 
+	attachmentCounts, err := s.repo.CountAttachmentsByMilestone(questUUID)
+	if err != nil {
+		return nil, err
+	}
+
 	rows := make([]taskmanagementdto.QuestMilestoneRowItem, 0, len(quest.Milestones))
 	var totalAmount float64
 
@@ -274,20 +341,41 @@ func (s *taskManagementService) GetQuestMilestones(clientIDStr, questIDStr strin
 			dueDateStr = &str
 		}
 
+		tasksCompleted := 0
+		for _, t := range m.Tasks {
+			if t.Status == models.TaskStatusCompleted {
+				tasksCompleted++
+			}
+		}
+
+		canRequestRevision := m.Status == models.MilestoneStatusAwaitingClientReview ||
+			m.Status == models.MilestoneStatusSubmittedForRelease
+
 		rows = append(rows, taskmanagementdto.QuestMilestoneRowItem{
-			SlNo:        i + 1,
-			ID:          m.ID.String(),
-			Name:        m.Title,
-			Description: m.Description,
-			TaskCount:   len(m.Tasks),
-			Progress:    progress,
-			StartDate:   startDateStr,
-			DueDate:     dueDateStr,
-			DueDays:     m.DueDays,
-			Amount:      utils.PaiseToRupees(m.AmountMinor),
-			Currency:    "INR",
-			Status:      string(m.Status),
-			OrderIndex:  m.OrderIndex,
+			SlNo:                  i + 1,
+			MilestoneID:           m.ID.String(),
+			ID:                    m.ID.String(),
+			Name:                  m.Title,
+			Title:                 m.Title,
+			Description:           m.Description,
+			TaskCount:             len(m.Tasks),
+			TasksTotal:            len(m.Tasks),
+			TasksCompleted:        tasksCompleted,
+			Progress:              progress,
+			ProgressPercent:       progress,
+			StartDate:             startDateStr,
+			DueDate:               dueDateStr,
+			DueDays:               m.DueDays,
+			Amount:                utils.PaiseToRupees(m.AmountMinor),
+			AmountMinor:           m.AmountMinor,
+			Currency:              "INR",
+			Status:                string(m.Status),
+			OrderIndex:            m.OrderIndex,
+			HasAttachments:        attachmentCounts[m.ID] > 0,
+			CanApproveRoadmap:     quest.Status == models.QuestStatusInProgress && m.Status == models.MilestoneStatusAwaitingClientReview,
+			CanCancelApproval:     m.Status == models.MilestoneStatusAgreed,
+			CanRequestRevision:    canRequestRevision,
+			CanReleaseDeliverable: m.Status == models.MilestoneStatusSubmittedForRelease,
 		})
 	}
 
@@ -717,7 +805,7 @@ func (s *taskManagementService) CancelQuestApproval(clientIDStr, questIDStr stri
 }
 
 // 12. GetQuestActivities
-func (s *taskManagementService) GetQuestActivities(clientIDStr, questIDStr string, limit, offset int) (*taskmanagementdto.QuestActivitiesTMDResponse, error) {
+func (s *taskManagementService) GetQuestActivities(clientIDStr, questIDStr string, days, limit, offset int) (*taskmanagementdto.QuestActivitiesTMDResponse, error) {
 	clientUUID, err := uuid.Parse(clientIDStr)
 	if err != nil {
 		return nil, apperrors.ErrInvalidUserID
@@ -740,7 +828,13 @@ func (s *taskManagementService) GetQuestActivities(clientIDStr, questIDStr strin
 		offset = 0
 	}
 
-	activities, total, err := s.repo.GetActivitiesByQuestID(questUUID, limit, offset)
+	var since *time.Time
+	if days > 0 {
+		t := time.Now().UTC().AddDate(0, 0, -days)
+		since = &t
+	}
+
+	activities, total, err := s.repo.GetActivitiesByQuestID(questUUID, since, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -958,6 +1052,104 @@ func (s *taskManagementService) UpdateTaskStatus(clientIDStr, taskIDStr, statusS
 		EndDate:     endStr,
 		Status:      string(task.Status),
 	}, nil
+}
+
+// clientQuestStatuses maps the status bucket query param to DB status values.
+// "closed" covers the legacy 'closed' value plus 'cancelled'; "all" drops the
+// status predicate entirely.
+func clientQuestStatuses(status string) []string {
+	switch status {
+	case "completed":
+		return []string{string(models.QuestStatusCompleted)}
+	case "closed":
+		return []string{"closed", string(models.QuestStatusCancelled)}
+	case "all":
+		return nil
+	default: // "active"
+		return []string{string(models.QuestStatusInProgress)}
+	}
+}
+
+// clientMilestoneTally counts non-cancelled milestones and how many are released.
+func clientMilestoneTally(ms []models.QuestMilestone) (total, completed int) {
+	for _, m := range ms {
+		if m.Status == models.MilestoneStatusCancelled {
+			continue
+		}
+		total++
+		if m.Status == models.MilestoneStatusReleased {
+			completed++
+		}
+	}
+	return total, completed
+}
+
+// clientMilestoneBuckets splits non-cancelled milestones for the dashboard donut.
+func clientMilestoneBuckets(ms []models.QuestMilestone) (total, completed, inProgress, pending int) {
+	for _, m := range ms {
+		if m.Status == models.MilestoneStatusCancelled {
+			continue
+		}
+		total++
+		switch m.Status {
+		case models.MilestoneStatusReleased:
+			completed++
+		case models.MilestoneStatusWorkInProgress, models.MilestoneStatusSubmittedForRelease:
+			inProgress++
+		default:
+			// draft / awaiting_client_review / revision_* / agreed / funding_pending /
+			// funded / disputed / refund_* all read as "pending" to the client.
+			pending++
+		}
+	}
+	return total, completed, inProgress, pending
+}
+
+func hasMilestoneStatus(ms []models.QuestMilestone, status models.MilestoneStatus) bool {
+	for _, m := range ms {
+		if m.Status == status {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyMilestoneStatus(ms []models.QuestMilestone, statuses ...models.MilestoneStatus) bool {
+	for _, s := range statuses {
+		if hasMilestoneStatus(ms, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func daysUntil(end time.Time) int {
+	d := int(math.Ceil(end.Sub(time.Now().UTC()).Hours() / 24))
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// questAssignee resolves the client-facing assignee label, kind, and verified badge.
+func (s *taskManagementService) questAssignee(q *models.Quest) (string, string, bool, error) {
+	if q.AcceptedPartyID != nil {
+		name := ""
+		verified := false
+		if q.AcceptedParty != nil {
+			name = q.AcceptedParty.Name
+			verified = q.AcceptedParty.IsVerified
+		}
+		return name, "party", verified, nil
+	}
+	if q.AssignedFreelancer != nil {
+		verified, err := s.repo.ClientVerified(q.AssignedFreelancer.ID)
+		if err != nil {
+			return "", "", false, err
+		}
+		return displayName(q.AssignedFreelancer), "individual", verified, nil
+	}
+	return "", "individual", false, nil
 }
 
 // Helper: Calculate progress percentage across milestones
