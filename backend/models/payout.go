@@ -17,6 +17,13 @@ const (
 	PayoutStatusFailed     PayoutStatus = "failed"
 	PayoutStatusCancelled  PayoutStatus = "cancelled"
 	PayoutStatusReversed   PayoutStatus = "reversed"
+
+	// PayoutStatusReconciliationRequired — the provider call ended with an
+	// UNKNOWN outcome (timeout, connection reset, 5xx, unreadable body). The
+	// provider may have accepted the payout, so the debit stays reserved and must
+	// NOT be re-credited. Only the payout reconciliation job (provider lookup by
+	// reference_id) or a confirmed payout.failed/reversed webhook may resolve it.
+	PayoutStatusReconciliationRequired PayoutStatus = "reconciliation_required"
 )
 
 type PayoutSource string

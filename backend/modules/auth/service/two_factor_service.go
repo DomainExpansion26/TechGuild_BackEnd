@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"techguild-backend/apperrors"
 	authdto "techguild-backend/modules/auth/dto"
@@ -36,7 +37,7 @@ func NewTwoFactorService() *TwoFactorService {
 	return &TwoFactorService{
 		userRepo: authrepo.NewUserRepository(),
 		tfaRepo:  authrepo.NewTwoFactorRepository(),
-		totp:     utils.NewTOTPService("TechGuild", utils.TwoFAEncryptionKey),
+		totp:     utils.NewTOTPService("TechGuild", utils.TwoFAEncryptionKey()),
 		redis:    postgres.RedisDB,
 	}
 }
@@ -205,7 +206,15 @@ func (s *TwoFactorService) VerifySetup(ctx context.Context, userID uuid.UUID, co
 
 func (s *TwoFactorService) VerifyLogin(ctx context.Context, temporaryToken, code string, device string, ipAddress string, userAgent string) (*authdto.LoginResponse, string, error) {
 	userID, jti, expiresAt, err := utils.ValidateTemporary2FATokenWithJTI(temporaryToken)
-	if err != nil || s.isTempTokenUsed(ctx, jti) {
+	if err != nil {
+		return nil, "", errors.New("invalid or expired session")
+	}
+
+	used, err := s.isTempTokenUsed(ctx, jti)
+	if err != nil {
+		return nil, "", err
+	}
+	if used {
 		return nil, "", errors.New("invalid or expired session")
 	}
 
@@ -230,15 +239,26 @@ func (s *TwoFactorService) VerifyLogin(ctx context.Context, temporaryToken, code
 	}
 	s.clearFailedAttempts(ctx, "login", userID)
 	utils.LogSecurityEvent(utils.EventTwoFALoginSuccess, userID.String(), "")
-	if !s.consumeTempToken(ctx, jti, expiresAt) {
-		return nil, "", errors.New("invalid or expired session")
+	if err := s.consumeTempToken(ctx, jti, expiresAt); err != nil {
+		return nil, "", err
 	}
 	return s.issueFinalTokens(userID, device, ipAddress, userAgent)
 }
 
 func (s *TwoFactorService) VerifyRecoveryCode(ctx context.Context, temporaryToken, code string, device string, ipAddress string, userAgent string) (*authdto.LoginResponse, string, error) {
-	userID, err := utils.ValidateTemporary2FAToken(temporaryToken)
+	// SEC-002: the recovery-code path must use the JTI-aware validator and
+	// atomically consume the JTI exactly like the TOTP path, otherwise the same
+	// temporary token can be replayed for its full TTL to mint new sessions.
+	userID, jti, expiresAt, err := utils.ValidateTemporary2FATokenWithJTI(temporaryToken)
 	if err != nil {
+		return nil, "", errors.New("invalid or expired session")
+	}
+
+	used, err := s.isTempTokenUsed(ctx, jti)
+	if err != nil {
+		return nil, "", err
+	}
+	if used {
 		return nil, "", errors.New("invalid or expired session")
 	}
 
@@ -259,6 +279,9 @@ func (s *TwoFactorService) VerifyRecoveryCode(ctx context.Context, temporaryToke
 			}
 			s.clearFailedAttempts(ctx, "recovery", userID)
 			utils.LogSecurityEvent(utils.EventRecoveryCodeUsed, userID.String(), "")
+			if err := s.consumeTempToken(ctx, jti, expiresAt); err != nil {
+				return nil, "", err
+			}
 			return s.issueFinalTokens(userID, device, ipAddress, userAgent)
 		}
 	}
@@ -399,21 +422,35 @@ func (s *TwoFactorService) issueFinalTokens(userID uuid.UUID, device, ipAddress,
 	}, refreshToken, nil
 }
 
-func (s *TwoFactorService) isTempTokenUsed(ctx context.Context, jti string) bool {
-	if s.redis == nil || jti == "" {
-		return false
+// isTempTokenUsed reports whether a temporary-token JTI has already been
+// consumed. SEC-002: it fails closed — a nil Redis client, a missing JTI or a
+// Redis error returns an error (mapped to 503 by the controller) instead of
+// pretending the token is unused.
+func (s *TwoFactorService) isTempTokenUsed(ctx context.Context, jti string) (bool, error) {
+	if s.redis == nil {
+		return false, apperrors.ErrServiceUnavailable
+	}
+	if jti == "" {
+		return false, errors.New("invalid or expired session")
 	}
 	exists, err := s.redis.Exists(ctx, "2fa_used_jti:"+jti).Result()
 	if err != nil {
-		log.Printf("2fa jti check error (failing open): %v", err)
-		return false
+		log.Printf("2fa jti check error (failing closed): %v", err)
+		return false, fmt.Errorf("2fa jti check: %w", apperrors.ErrServiceUnavailable)
 	}
-	return exists > 0
+	return exists > 0, nil
 }
 
-func (s *TwoFactorService) consumeTempToken(ctx context.Context, jti string, expiresAt time.Time) bool {
-	if s.redis == nil || jti == "" {
-		return true
+// consumeTempToken atomically marks a temporary-token JTI as used (SetNX with
+// the token's remaining TTL). SEC-002: it fails closed — a nil Redis client, a
+// missing JTI or a Redis error returns an error instead of allowing the token
+// to be replayed; ok=false means the JTI was already consumed.
+func (s *TwoFactorService) consumeTempToken(ctx context.Context, jti string, expiresAt time.Time) error {
+	if s.redis == nil {
+		return apperrors.ErrServiceUnavailable
+	}
+	if jti == "" {
+		return errors.New("invalid or expired session")
 	}
 	ttl := time.Until(expiresAt)
 	if ttl <= 0 {
@@ -421,8 +458,11 @@ func (s *TwoFactorService) consumeTempToken(ctx context.Context, jti string, exp
 	}
 	ok, err := s.redis.SetNX(ctx, "2fa_used_jti:"+jti, "1", ttl).Result()
 	if err != nil {
-		log.Printf("2fa jti consume error (failing open): %v", err)
-		return true
+		log.Printf("2fa jti consume error (failing closed): %v", err)
+		return fmt.Errorf("2fa jti consume: %w", apperrors.ErrServiceUnavailable)
 	}
-	return ok
+	if !ok {
+		return errors.New("invalid or expired session")
+	}
+	return nil
 }

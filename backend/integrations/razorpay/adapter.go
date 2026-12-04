@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"techguild-backend/apperrors"
 	paymentprovider "techguild-backend/integrations/paymentprovider"
 	"time"
@@ -25,6 +27,11 @@ import (
 type Adapter struct {
 	client        *Client
 	accountNumber string
+
+	// baseURL and timeout are overridable in tests (httptest server); production
+	// always uses https://api.razorpay.com/v1 with a 30s client timeout.
+	baseURL string
+	timeout time.Duration
 }
 
 // NewAdapter — payments + refunds only (no RazorpayX account number).
@@ -43,6 +50,22 @@ func NewAdapterWithPayouts(client *Client, accountNumber string) *Adapter {
 
 func (a *Adapter) Name() string {
 	return "razorpay"
+}
+
+// apiBaseURL — production Razorpay API root, overridable in tests.
+func (a *Adapter) apiBaseURL() string {
+	if a.baseURL != "" {
+		return a.baseURL
+	}
+	return "https://api.razorpay.com/v1"
+}
+
+// clientTimeout — production RazorpayX request timeout, overridable in tests.
+func (a *Adapter) clientTimeout() time.Duration {
+	if a.timeout > 0 {
+		return a.timeout
+	}
+	return 30 * time.Second
 }
 
 // ============================================================
@@ -332,13 +355,29 @@ func (a *Adapter) DeletePayoutFundAccount(providerFundAccountID string) error {
 
 func (a *Adapter) CreatePayout(req paymentprovider.PayoutRequest) (*paymentprovider.PayoutResult, error) {
 	if a.accountNumber == "" {
-		return nil, apperrors.ErrProviderUnsupported
+		// No RazorpayX source account configured, so the request is refused here
+		// and never reaches the provider. Typed as a rejection (nothing was sent)
+		// so the withdrawal path compensates the reserved debit instead of parking
+		// an idle payout in reconciliation_required until a human notices.
+		return nil, &paymentprovider.ProviderRejectionError{
+			Provider: "razorpay",
+			Message:  apperrors.ErrProviderUnsupported.Error() + ": no RazorpayX source account configured",
+		}
 	}
 	if req.Amount <= 0 {
-		return nil, errors.New("razorpayx: amount must be positive")
+		return nil, &paymentprovider.ProviderRejectionError{Provider: "razorpay", Message: "amount must be positive"}
 	}
 	if req.ProviderFundAccountID == "" {
-		return nil, errors.New("razorpayx: fund_account_id required")
+		return nil, &paymentprovider.ProviderRejectionError{Provider: "razorpay", Message: "fund_account_id required"}
+	}
+
+	// reference_id is our own payout id: the provider echoes it back on the payout
+	// entity, so a payout whose create response was lost can still be found by
+	// the reconciliation lookup. Only a caller without a stable id falls back to
+	// a random reference.
+	referenceID := req.ReferenceID
+	if referenceID == "" {
+		referenceID = "tg_po_" + shortID()
 	}
 
 	payoutData := map[string]interface{}{
@@ -349,7 +388,7 @@ func (a *Adapter) CreatePayout(req paymentprovider.PayoutRequest) (*paymentprovi
 		"mode":                 "IMPS",
 		"purpose":              "payout",
 		"queue_if_low_balance": true,
-		"reference_id":         "tg_po_" + shortID(),
+		"reference_id":         referenceID,
 		"narration":            req.Description,
 		"notes": map[string]string{
 			"techguild_user_id":         req.UserID,
@@ -363,6 +402,9 @@ func (a *Adapter) CreatePayout(req paymentprovider.PayoutRequest) (*paymentprovi
 
 	body, err := a.razorpayXPost("/payouts", payoutData, headers)
 	if err != nil {
+		// Already classified as a definite rejection or an unknown outcome by
+		// razorpayXPost; wrapping with %w keeps that classification intact for
+		// the caller (compensate vs hold-for-reconciliation).
 		return nil, fmt.Errorf("razorpayx payout create failed: %w", err)
 	}
 
@@ -371,19 +413,16 @@ func (a *Adapter) CreatePayout(req paymentprovider.PayoutRequest) (*paymentprovi
 	amt := toInt64(body["amount"])
 	currency := toStr(body["currency"])
 
-	switch status {
-	case "processed":
-		status = "paid"
-	case "queued", "pending":
-		status = "pending"
-	case "processing":
-		status = "processing"
-	case "failed", "cancelled", "reversed":
-		status = "failed"
-	}
+	status = normalizePayoutStatus(status)
 
 	if payoutID == "" {
-		return nil, errors.New("razorpayx: payout id missing")
+		// The provider accepted the request but returned no payout id, so the
+		// payout may well exist: never let the caller treat this as a rejection.
+		return nil, &paymentprovider.ProviderOutcomeUnknownError{
+			Provider:    "razorpay",
+			Reason:      "payout id missing from accepted response",
+			RequestSent: true,
+		}
 	}
 	if currency == "" {
 		currency = "INR"
@@ -410,12 +449,19 @@ func (a *Adapter) razorpayXPost(
 ) (map[string]interface{}, error) {
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		// Encoding happens before the request exists, so nothing reached the
+		// provider: a definite rejection, never an unknown outcome. (For a payout
+		// that means the caller may safely compensate.)
+		return nil, &paymentprovider.ProviderRejectionError{
+			Provider: "razorpay",
+			Message:  "encode request body: " + err.Error(),
+		}
 	}
 
-	url := "https://api.razorpay.com/v1" + path
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBody))
+	reqURL := a.apiBaseURL() + path
+	req, err := http.NewRequest("POST", reqURL, bytes.NewBuffer(jsonBody))
 	if err != nil {
+		// Nothing was sent — a local failure, not an unknown provider outcome.
 		return nil, err
 	}
 	req.SetBasicAuth(a.client.KeyID(), a.client.KeySecret())
@@ -424,24 +470,200 @@ func (a *Adapter) razorpayXPost(
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: a.clientTimeout()}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// The request may have been accepted before the connection died: the
+		// outcome is unknown, never a definite failure.
+		return nil, classifyPayoutTransportError(err)
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, readErr := io.ReadAll(resp.Body)
 
+	if resp.StatusCode >= 500 {
+		// A 5xx cannot tell us whether the payout was created.
+		return nil, &paymentprovider.ProviderOutcomeUnknownError{
+			Provider:    "razorpay",
+			Reason:      fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateBody(respBody)),
+			RequestSent: true,
+		}
+	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("razorpayx HTTP %d: %s", resp.StatusCode, string(respBody))
+		// The provider answered and refused: nothing was created.
+		return nil, &paymentprovider.ProviderRejectionError{
+			Provider:   "razorpay",
+			StatusCode: resp.StatusCode,
+			Message:    truncateBody(respBody),
+		}
+	}
+	if readErr != nil {
+		return nil, &paymentprovider.ProviderOutcomeUnknownError{
+			Provider:    "razorpay",
+			Reason:      "unreadable response body after a successful status",
+			RequestSent: true,
+			Err:         readErr,
+		}
 	}
 
 	var result map[string]interface{}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, fmt.Errorf("razorpayx response parse: %w", err)
+		// 2xx but an unparseable body: the payout may exist.
+		return nil, &paymentprovider.ProviderOutcomeUnknownError{
+			Provider:    "razorpay",
+			Reason:      "unparseable response body after a successful status",
+			RequestSent: true,
+			Err:         err,
+		}
 	}
 	return result, nil
+}
+
+// razorpayXGet — direct HTTP GET against RazorpayX (no SDK method for payouts).
+func (a *Adapter) razorpayXGet(path string, query map[string]string) (map[string]interface{}, error) {
+	reqURL := a.apiBaseURL() + path
+	if len(query) > 0 {
+		q := url.Values{}
+		for k, v := range query {
+			q.Set(k, v)
+		}
+		reqURL += "?" + q.Encode()
+	}
+
+	req, err := http.NewRequest("GET", reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(a.client.KeyID(), a.client.KeySecret())
+
+	client := &http.Client{Timeout: a.clientTimeout()}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("razorpayx lookup transport error: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, readErr := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		// A failed lookup proves nothing about the payout: the caller must retry,
+		// never compensate on this.
+		return nil, fmt.Errorf("razorpayx HTTP %d: %s", resp.StatusCode, truncateBody(respBody))
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("razorpayx lookup read response: %w", readErr)
+	}
+
+	var result map[string]interface{}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, fmt.Errorf("razorpayx lookup response parse: %w", err)
+	}
+	return result, nil
+}
+
+// GetPayoutByReference — GET /payouts?account_number=...&reference_id=...
+// resolves the payout we created with that reference_id. RazorpayX scopes the
+// list to one source account and answers 400 when account_number is missing, so
+// both filters must travel together.
+//
+// An empty result set is the ONLY conclusive "this payout does not exist"
+// answer; every other failure is returned as an error so reconciliation keeps
+// the funds held.
+func (a *Adapter) GetPayoutByReference(referenceID string) (*paymentprovider.PayoutResult, error) {
+	if a.accountNumber == "" {
+		return nil, apperrors.ErrProviderUnsupported
+	}
+	if referenceID == "" {
+		return nil, errors.New("razorpayx: reference id required")
+	}
+
+	body, err := a.razorpayXGet("/payouts", map[string]string{
+		"account_number": a.accountNumber,
+		"reference_id":   referenceID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("razorpayx payout lookup failed: %w", err)
+	}
+
+	items, _ := body["items"].([]interface{})
+	if len(items) == 0 {
+		return nil, apperrors.ErrProviderPayoutNotFound
+	}
+
+	// Never settle or re-credit a payout on the filter alone: verify the
+	// reference the provider echoed back. Items exist but none carries our
+	// reference_id means the provider's answer contradicts the filter — that
+	// proves nothing, so it must not release funds (plain error, not NotFound).
+	for _, item := range items {
+		entity, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if toStr(entity["reference_id"]) != referenceID {
+			continue
+		}
+
+		currency := toStr(entity["currency"])
+		if currency == "" {
+			currency = "INR"
+		}
+		return &paymentprovider.PayoutResult{
+			ProviderPayoutID: toStr(entity["id"]),
+			Status:           normalizePayoutStatus(toStr(entity["status"])),
+			Amount:           toInt64(entity["amount"]),
+			Currency:         currency,
+			FailureReason:    toStr(entity["failure_reason"]),
+		}, nil
+	}
+
+	return nil, fmt.Errorf(
+		"razorpayx: %d payout(s) returned for reference_id %q but none has that reference_id",
+		len(items), referenceID)
+}
+
+// normalizePayoutStatus maps a RazorpayX payout status onto our PayoutStatus.
+func normalizePayoutStatus(status string) string {
+	switch status {
+	case "processed":
+		return "paid"
+	case "queued", "pending":
+		return "pending"
+	case "processing":
+		return "processing"
+	case "failed", "cancelled", "reversed":
+		return "failed"
+	}
+	return status
+}
+
+// classifyPayoutTransportError turns a net/http transport failure into an
+// outcome-unknown error. A dial failure mean the request never left this process
+// (safe to compensate); a timeout/reset after connect may have been accepted.
+func classifyPayoutTransportError(err error) *paymentprovider.ProviderOutcomeUnknownError {
+	requestSent := true
+
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	if errors.As(err, &dnsErr) {
+		requestSent = false
+	} else if errors.As(err, &opErr) && opErr.Op == "dial" {
+		requestSent = false
+	}
+
+	return &paymentprovider.ProviderOutcomeUnknownError{
+		Provider:    "razorpay",
+		Reason:      "transport error",
+		RequestSent: requestSent,
+		Err:         err,
+	}
+}
+
+// truncateBody keeps provider error bodies out of unbounded log lines.
+func truncateBody(body []byte) string {
+	const maxLen = 512
+	if len(body) <= maxLen {
+		return string(body)
+	}
+	return string(body[:maxLen]) + "...(truncated)"
 }
 
 // ============================================================

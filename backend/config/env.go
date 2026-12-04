@@ -1,11 +1,15 @@
 package config
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"strings"
 
+	"github.com/joho/godotenv"
 	"github.com/spf13/viper"
+
+	"techguild-backend/utils"
 )
 
 func LoadConfig() (*Config, error) {
@@ -45,6 +49,13 @@ func LoadConfig() (*Config, error) {
 	viper.AutomaticEnv()
 
 	_ = viper.ReadInConfig()
+
+	// SEC-001: export .env into the process environment (without overriding
+	// real environment variables) BEFORE any secret is read via os.Getenv.
+	// viper.ReadInConfig only exposes .env keys through viper, not the
+	// environment, and package-level secret initialization was removed —
+	// lazy secret loading relies on this export having happened.
+	_ = godotenv.Load()
 
 	cfg := &Config{
 		AppName: viper.GetString("APP_NAME"),
@@ -126,9 +137,44 @@ func LoadConfig() (*Config, error) {
 		)
 	}
 
+	// SEC-001: fail closed in production when required secrets are missing,
+	// empty, or malformed. Tests inject explicit test values.
+	if err := validateProductionSecrets(); err != nil {
+		return nil, err
+	}
+
 	LogKYCShadowModeAssertion(cfg.KYCPolicy)
 
 	return cfg, nil
+}
+
+// validateProductionSecrets fails closed in production when TWO_FACTOR_ENCRYPTION_KEY,
+// TWO_FACTOR_TEMP_TOKEN_SECRET, or HASH_SALT is missing or empty, and when
+// TWO_FACTOR_ENCRYPTION_KEY is not a valid base64-encoded 32-byte AES-256 key.
+// Non-production processes (development, tests) are not blocked; tests inject
+// their own values and there is no fallback in the production code paths.
+func validateProductionSecrets() error {
+	if !isProductionEnv() {
+		return nil
+	}
+
+	var missing []string
+	for _, key := range []string{"TWO_FACTOR_ENCRYPTION_KEY", "TWO_FACTOR_TEMP_TOKEN_SECRET", "HASH_SALT"} {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf(
+			"[config] missing required secrets in production: %s must be set (see .env.production.example)",
+			strings.Join(missing, ", "),
+		)
+	}
+
+	if _, err := utils.DecodeTwoFAEncryptionKey(os.Getenv("TWO_FACTOR_ENCRYPTION_KEY")); err != nil {
+		return err
+	}
+	return nil
 }
 
 // isProductionEnv reports whether the process is running in production.

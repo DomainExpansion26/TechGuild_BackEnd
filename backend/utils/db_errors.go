@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
 )
 
 func IsDuplicateKeyError(err error) bool {
@@ -12,6 +13,13 @@ func IsDuplicateKeyError(err error) bool {
 		return pgErr.Code == "23505" // Unique violation error code
 	}
 	return false
+}
+
+// IsIdempotencyConflict reports whether err is a unique-index violation on an
+// idempotency-key insert (SEC-003). Covers both Postgres (pgx 23505, used in
+// production) and GORM-translated duplicate-key errors (used by sqlite tests).
+func IsIdempotencyConflict(err error) bool {
+	return errors.Is(err, gorm.ErrDuplicatedKey) || IsDuplicateKeyError(err)
 }
 
 // GetDuplicateKeyConstraint returns the constraint name that caused a

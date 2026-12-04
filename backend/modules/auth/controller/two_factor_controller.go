@@ -60,6 +60,10 @@ func VerifyLogin2FAHandler(ctx context.Context, input *authdto.VerifyLogin2FAInp
 			errors.Is(err, apperrors.ErrTooManyFailedAttempts) {
 			return nil, huma.Error429TooManyRequests(err.Error())
 		}
+		if errors.Is(err, apperrors.ErrServiceUnavailable) {
+			// SEC-002: Redis unavailable must fail closed as 503, never as a bypass.
+			return nil, huma.Error503ServiceUnavailable(err.Error())
+		}
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
@@ -94,6 +98,10 @@ func VerifyRecoveryCodeHandler(ctx context.Context, input *authdto.VerifyRecover
 		if errors.Is(err, apperrors.ErrRateLimited) ||
 			errors.Is(err, apperrors.ErrTooManyFailedAttempts) {
 			return nil, huma.Error429TooManyRequests(err.Error())
+		}
+		if errors.Is(err, apperrors.ErrServiceUnavailable) {
+			// SEC-002: Redis unavailable must fail closed as 503, never as a bypass.
+			return nil, huma.Error503ServiceUnavailable(err.Error())
 		}
 		return nil, huma.Error401Unauthorized(err.Error())
 	}

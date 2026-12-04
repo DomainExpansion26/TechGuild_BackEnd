@@ -20,15 +20,25 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func getEnvOrPanic(key string) string {
+// requireEnv reads a required secret from the process environment. There is
+// deliberately NO fallback: a missing or empty secret panics. Production
+// startup is validated earlier by config.LoadConfig; tests inject their own
+// values via t.Setenv.
+func requireEnv(key string) string {
 	val := os.Getenv(key)
 	if val == "" {
-		val = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" // 32-byte zero base64 fallback for tests
+		panic(fmt.Sprintf("%s must be set (missing or empty secret is not allowed)", key))
 	}
 	return val
 }
 
-var TwoFAEncryptionKey = mustDecodeBase64Key(getEnvOrPanic("TWO_FACTOR_ENCRYPTION_KEY")) // must be 32 bytes (AES-256)
+// TwoFAEncryptionKey returns the AES-256 key for TOTP secret encryption,
+// decoded lazily from TWO_FACTOR_ENCRYPTION_KEY (base64, exactly 32 bytes).
+// Lazy loading keeps secret evaluation after config.LoadConfig exports .env
+// values into the process environment.
+func TwoFAEncryptionKey() []byte {
+	return mustDecodeBase64Key(requireEnv("TWO_FACTOR_ENCRYPTION_KEY"))
+}
 
 type TOTPService struct {
 	issuer        string
@@ -39,13 +49,24 @@ func NewTOTPService(issuer string, encryptionKey []byte) *TOTPService {
 	return &TOTPService{issuer: issuer, encryptionKey: encryptionKey}
 }
 
-func mustDecodeBase64Key(encoded string) []byte {
+// DecodeTwoFAEncryptionKey validates a base64-encoded AES-256 key and returns
+// the decoded bytes. Used by config startup validation (fail closed) and by
+// TwoFAEncryptionKey.
+func DecodeTwoFAEncryptionKey(encoded string) ([]byte, error) {
 	key, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		panic("invalid TWO_FACTOR_ENCRYPTION_KEY: must be valid base64")
+		return nil, fmt.Errorf("invalid TWO_FACTOR_ENCRYPTION_KEY: must be valid base64")
 	}
 	if len(key) != 32 {
-		panic(fmt.Sprintf("invalid TWO_FACTOR_ENCRYPTION_KEY: must decode to 32 bytes (AES-256), got %d", len(key)))
+		return nil, fmt.Errorf("invalid TWO_FACTOR_ENCRYPTION_KEY: must decode to 32 bytes (AES-256), got %d", len(key))
+	}
+	return key, nil
+}
+
+func mustDecodeBase64Key(encoded string) []byte {
+	key, err := DecodeTwoFAEncryptionKey(encoded)
+	if err != nil {
+		panic(err.Error())
 	}
 	return key
 }

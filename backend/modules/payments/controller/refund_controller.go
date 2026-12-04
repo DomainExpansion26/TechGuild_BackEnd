@@ -74,7 +74,8 @@ func mapRefundError(err error) error {
 		return huma.Error400BadRequest(err.Error())
 
 	case errors.Is(err, apperrors.ErrRefAlreadyRefunded),
-		errors.Is(err, apperrors.ErrRefStateRace):
+		errors.Is(err, apperrors.ErrRefStateRace),
+		errors.Is(err, apperrors.ErrIdempotencyKeyConflict):
 		return huma.Error409Conflict(err.Error())
 
 	case errors.Is(err, apperrors.ErrRefProviderFailed),

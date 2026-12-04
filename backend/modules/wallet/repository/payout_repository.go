@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"time"
+
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 
@@ -12,12 +14,21 @@ type PayoutRepository interface {
 	Create(payout *models.Payout) error
 	GetByID(id uuid.UUID) (*models.Payout, error)
 	GetByProviderPayoutID(provider, providerPayoutID string) (*models.Payout, error)
-	GetByIdempotencyKey(key string) (*models.Payout, error)
+	// GetByIdempotencyKey is user-scoped (SEC-003): a user may only ever
+	// resolve their own idempotency key. A key belonging to another user is
+	// indistinguishable from "not found" here; a colliding insert is rejected
+	// by uniq_payout_idem and mapped to a safe conflict error by the service.
+	GetByIdempotencyKey(key string, userID uuid.UUID) (*models.Payout, error)
 	GetByMilestonePaymentID(mpID uuid.UUID) (*models.Payout, error)
 	UpdateStatus(id uuid.UUID, status models.PayoutStatus) error
 	MarkPaid(id uuid.UUID) error
 	MarkFailed(id uuid.UUID, reason string) error
 	ListByUser(userID uuid.UUID) ([]models.Payout, error)
+
+	// ListStaleReconciliationRequired returns payouts whose provider outcome is
+	// unknown (PAY-001) and that were created before `before`. Oldest first, so a
+	// long-stuck payout is resolved before a fresh one.
+	ListStaleReconciliationRequired(before time.Time) ([]models.Payout, error)
 
 	WithTransaction(fn func(txRepo PayoutRepository) error) error
 	ListWithdrawalsByUser(userID uuid.UUID, limit, offset int) ([]models.Payout, int64, error)
@@ -65,9 +76,9 @@ func (r *payoutRepository) GetByProviderPayoutID(provider, providerPayoutID stri
 	return &p, nil
 }
 
-func (r *payoutRepository) GetByIdempotencyKey(key string) (*models.Payout, error) {
+func (r *payoutRepository) GetByIdempotencyKey(key string, userID uuid.UUID) (*models.Payout, error) {
 	var p models.Payout
-	err := r.db.Where("idempotency_key = ?", key).First(&p).Error
+	err := r.db.Where("idempotency_key = ? AND user_id = ?", key, userID).First(&p).Error
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +140,15 @@ func (r *payoutRepository) MarkFailed(id uuid.UUID, reason string) error {
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+func (r *payoutRepository) ListStaleReconciliationRequired(before time.Time) ([]models.Payout, error) {
+	var payouts []models.Payout
+	err := r.db.
+		Where("status = ? AND created_at < ?", models.PayoutStatusReconciliationRequired, before).
+		Order("created_at ASC").
+		Find(&payouts).Error
+	return payouts, err
 }
 
 func (r *payoutRepository) ListByUser(userID uuid.UUID) ([]models.Payout, error) {

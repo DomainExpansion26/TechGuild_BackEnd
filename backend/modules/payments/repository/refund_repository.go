@@ -12,7 +12,13 @@ type RefundRepository interface {
 	Create(refund *models.Refund) error
 	GetByID(id uuid.UUID) (*models.Refund, error)
 	GetByProviderRefundID(provider, providerRefundID string) (*models.Refund, error)
-	GetByIdempotencyKey(key string) (*models.Refund, error)
+	// GetByIdempotencyKey is quest-scoped (SEC-003): refunds carry no user_id
+	// column, but the service verifies quest.ClientID == caller immediately
+	// before this lookup, so scoping by the caller's quest is equivalent —
+	// another user's key is indistinguishable from "not found". A colliding
+	// insert is rejected by uniq_refund_idem and mapped to a safe conflict
+	// error by the service.
+	GetByIdempotencyKey(key string, questID uuid.UUID) (*models.Refund, error)
 	ListByPayment(paymentID uuid.UUID) ([]models.Refund, error)
 	UpdateStatus(id uuid.UUID, status models.RefundStatus) error
 	MarkCompleted(id uuid.UUID) error
@@ -67,9 +73,9 @@ func (r *refundRepository) GetByProviderRefundID(provider, providerRefundID stri
 	return &ref, nil
 }
 
-func (r *refundRepository) GetByIdempotencyKey(key string) (*models.Refund, error) {
+func (r *refundRepository) GetByIdempotencyKey(key string, questID uuid.UUID) (*models.Refund, error) {
 	var ref models.Refund
-	err := r.db.Where("idempotency_key = ?", key).First(&ref).Error
+	err := r.db.Where("idempotency_key = ? AND quest_id = ?", key, questID).First(&ref).Error
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package migration
 
 import (
 	"log"
+	"strings"
 
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
@@ -114,6 +115,11 @@ func Migrate() {
 	// Raw SQL: CHECK constraints + partial unique indexes
 	if err := migratePaymentConstraints(postgres.DB); err != nil {
 		log.Fatal("Payment constraints migration failed:", err)
+	}
+
+	// Raw SQL: widen chk_payout_status for PAY-001 reconciliation state.
+	if err := migratePayoutStatusConstraint(postgres.DB); err != nil {
+		log.Fatal("Payout status constraint migration failed:", err)
 	}
 
 	if err := migrateMilestonePaymentConstraints(postgres.DB); err != nil {
@@ -476,12 +482,8 @@ func migrateMilestonePaymentConstraints(db *gorm.DB) error {
 
 		// ==================== payouts ====================
 
-		`DO $$ BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_payout_status') THEN
-				ALTER TABLE payouts ADD CONSTRAINT chk_payout_status
-				CHECK (status IN ('pending','processing','paid','failed','cancelled','reversed'));
-			END IF;
-		END $$;`,
+		// chk_payout_status is created by migratePayoutStatusConstraint, which can
+		// also WIDEN an existing constraint (PAY-001 added reconciliation_required).
 
 		`DO $$ BEGIN
 			IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_payout_amount_positive') THEN
@@ -563,4 +565,57 @@ func migrateMilestonePaymentConstraints(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// ============================================================
+// Payout status constraint (PAY-001)
+// ============================================================
+
+// migratePayoutStatusConstraint installs chk_payout_status with every payout
+// status the Go enum knows, including reconciliation_required.
+//
+// The previous version added the constraint only when it did not exist, which can
+// never widen an existing one — a database that already had the six-value form
+// would keep rejecting reconciliation_required. So the old constraint is dropped
+// and re-added. Both statements run in ONE transaction: there is no window in
+// which the column is unconstrained.
+func migratePayoutStatusConstraint(db *gorm.DB) error {
+	if db.Dialector.Name() != "postgres" {
+		// SQLite (test harness) has no named CHECK constraints on payouts, so there
+		// is nothing to widen — AutoMigrate already accepts any varchar status.
+		return nil
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(payoutStatusConstraintDropSQL()).Error; err != nil {
+			return err
+		}
+		return tx.Exec(payoutStatusConstraintSQL()).Error
+	})
+}
+
+// payoutStatusConstraintDropSQL — idempotent drop of the previous constraint.
+func payoutStatusConstraintDropSQL() string {
+	return "ALTER TABLE payouts DROP CONSTRAINT IF EXISTS chk_payout_status"
+}
+
+// payoutStatusConstraintSQL returns the ADD CONSTRAINT statement for the payout
+// status enum, built from the model constants so the SQL cannot drift from the Go
+// enum. Kept as a function so the exact value list is testable without Postgres.
+func payoutStatusConstraintSQL() string {
+	statuses := []models.PayoutStatus{
+		models.PayoutStatusPending,
+		models.PayoutStatusProcessing,
+		models.PayoutStatusPaid,
+		models.PayoutStatusFailed,
+		models.PayoutStatusCancelled,
+		models.PayoutStatusReversed,
+		models.PayoutStatusReconciliationRequired,
+	}
+
+	quoted := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		quoted = append(quoted, "'"+string(status)+"'")
+	}
+	return "ALTER TABLE payouts ADD CONSTRAINT chk_payout_status CHECK (status IN (" +
+		strings.Join(quoted, ",") + "))"
 }

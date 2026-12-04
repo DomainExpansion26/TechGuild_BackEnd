@@ -352,12 +352,21 @@ func (s *questService) ListQuests(userID string, req questboarddto.ListQuestsInp
 		// Freelancer marketplace view; also covers anonymous / account-type-less callers.
 		filter.AllowedRanks = utils.GetVisibleRanks(requesterRank)
 		if req.Status != "" {
+			// SEC-003 item 6: non-owners only ever reach public statuses. A
+			// non-public filter (draft, in_progress, cancelled, …) matches
+			// nothing — it must neither leak other users' drafts nor silently
+			// widen to the whole marketplace.
+			if !isPublicMarketplaceStatus(req.Status) {
+				return &questboarddto.ListQuestsResponse{
+					Quests:     []questboarddto.QuestListItem{},
+					NextCursor: "",
+					HasMore:    false,
+					Total:      0,
+				}, nil
+			}
 			filter.Status = req.Status
 		} else {
-			filter.StatusIn = []string{
-				string(models.QuestStatusOpen),
-				string(models.QuestStatusPublished),
-			}
+			filter.StatusIn = publicMarketplaceStatuses()
 		}
 	}
 
@@ -969,6 +978,26 @@ func questIDs(quests []models.Quest) []uuid.UUID {
 		ids[i] = quests[i].ID
 	}
 	return ids
+}
+
+// publicMarketplaceStatuses are the only quest statuses a caller who does not
+// own the quest may list (SEC-003 item 6).
+func publicMarketplaceStatuses() []string {
+	return []string{
+		string(models.QuestStatusOpen),
+		string(models.QuestStatusPublished),
+	}
+}
+
+// isPublicMarketplaceStatus reports whether a requested status filter is one a
+// non-owner may apply.
+func isPublicMarketplaceStatus(status string) bool {
+	for _, public := range publicMarketplaceStatuses() {
+		if status == public {
+			return true
+		}
+	}
+	return false
 }
 
 // viewerState returns the caller's bookmarked quest ids and their lowercased
