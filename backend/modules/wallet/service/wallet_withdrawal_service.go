@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ()
@@ -62,8 +63,9 @@ func (s *WalletWithdrawalService) RequestWithdrawal(
 	}
 	amountMinor := utils.RupeesToPaise(req.Amount)
 
-	// ---- 1. Idempotency check ----
-	existing, err := s.payoutRepo.GetByIdempotencyKey(req.IdempotencyKey)
+	// ---- 1. Idempotency check (SEC-003: user-scoped — another user's key
+	// must be indistinguishable from "not found"; never resolve their row) ----
+	existing, err := s.payoutRepo.GetByIdempotencyKey(req.IdempotencyKey, userUUID)
 	if err == nil && existing != nil {
 		return s.buildIdempotentResponse(existing)
 	}
@@ -116,8 +118,11 @@ func (s *WalletWithdrawalService) RequestWithdrawal(
 		now := time.Now()
 
 		var w models.Wallet
-		if err := tx.Raw("SELECT * FROM wallets WHERE id = ? FOR UPDATE", wallet.ID).
-			Scan(&w).Error; err != nil {
+		// clause.Locking, not raw "FOR UPDATE" SQL: identical SELECT ... FOR
+		// UPDATE on postgres, and sqlite-tolerant for tests.
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", wallet.ID).
+			First(&w).Error; err != nil {
 			return fmt.Errorf("lock wallet: %w", err)
 		}
 		if w.AvailableBalanceMinor < amountMinor {
@@ -192,6 +197,12 @@ func (s *WalletWithdrawalService) RequestWithdrawal(
 	})
 
 	if err != nil {
+		// SEC-003: uniq_payout_idem is globally unique — a cross-user key
+		// collision surfaces here as a duplicate-index error. Return a safe
+		// conflict with no data about the other user.
+		if utils.IsIdempotencyConflict(err) {
+			return nil, apperrors.ErrIdempotencyKeyConflict
+		}
 		log.Printf("Withdrawal reserve TX failed for user=%s: %v", userUUID, err)
 		return nil, fmt.Errorf("failed to process withdrawal: %w", err)
 	}
@@ -204,12 +215,29 @@ func (s *WalletWithdrawalService) RequestWithdrawal(
 		ProviderFundAccountID: *pm.ProviderMethodID,
 		IdempotencyKey:        req.IdempotencyKey,
 		Description:           "Wallet withdrawal",
+		// Our payout id travels to the provider as reference_id, so a payout whose
+		// create response is lost can still be reconciled by looking it up.
+		ReferenceID: payoutID.String(),
 	})
 
-	// ---- 6. Step C: finalize, or compensate the debit ----
+	// ---- 6. Step C: finalize, park for reconciliation, or compensate ----
 	if providerErr != nil {
+		// PAY-001: compensating is only safe when the provider DEFINITELY created
+		// no payout. A timeout/5xx may mean the payout was accepted, and
+		// re-crediting the wallet then pays the user twice.
+		if mustReconcile(providerErr) {
+			log.Printf("CRITICAL: provider outcome UNKNOWN for user=%s payout=%s — funds held for reconciliation: %v",
+				userUUID, payoutID, providerErr)
+			if markErr := markPayoutReconciliationRequired(payoutID, providerErr.Error()); markErr != nil {
+				// The debit is still reserved (no double payout), but the row could
+				// not be parked, so an operator has to look at it.
+				log.Printf("CRITICAL: could not park payout=%s as reconciliation_required: %v", payoutID, markErr)
+				return nil, apperrors.ErrWDReversalFailed
+			}
+			return nil, apperrors.ErrWDReconciliationRequired
+		}
 		log.Printf("provider CreatePayout failed for user=%s payout=%s: %v", userUUID, payoutID, providerErr)
-		if compErr := s.compensateFailedPayout(payoutID, wallet.ID, userUUID, amountMinor, providerErr.Error()); compErr != nil {
+		if compErr := compensatePayoutDebit(payoutID, providerErr.Error()); compErr != nil {
 			log.Printf("CRITICAL: withdrawal compensation FAILED user=%s payout=%s amount_minor=%d: %v", userUUID, payoutID, amountMinor, compErr)
 			return nil, apperrors.ErrWDReversalFailed
 		}
@@ -252,25 +280,41 @@ func (s *WalletWithdrawalService) RequestWithdrawal(
 	}, nil
 }
 
-// compensateFailedPayout reverses the Step-A debit when the provider refused the
-// payout. It locks the Payout row and re-checks its status, and it reuses the exact
-// idempotency key the async payout webhook uses, so the two paths cannot both
-// re-credit the same debit.
-func (s *WalletWithdrawalService) compensateFailedPayout(
-	payoutID uuid.UUID,
-	walletDBID uuid.UUID,
-	userUUID uuid.UUID,
-	amountMinor int64,
-	reason string,
-) error {
+// mustReconcile reports whether a provider error leaves the payout outcome
+// unknown. Fail-closed: an untyped error counts as unknown too, because the funds
+// may only be released on an error that PROVES no payout exists.
+func mustReconcile(providerErr error) bool {
+	if paymentprovider.IsProviderRejection(providerErr) {
+		return false // provider answered and refused; nothing was created
+	}
+	if paymentprovider.IsOutcomeUnknown(providerErr) && !paymentprovider.OutcomeUnknownRequestSent(providerErr) {
+		return false // transport failed before the request could be sent
+	}
+	return true
+}
+
+// compensatePayoutDebit returns a withdrawal's reserved debit to the wallet.
+// Callers must have proven that no payout exists at the provider: a definite
+// rejection, a provably-unsent request, or a reconciliation lookup that found
+// nothing.
+//
+// Safe to call from the sync path, the reconciliation job and a webhook: it
+// re-checks the payout status under a row lock and writes the reversal with the
+// shared "payout:<id>:reversal" idempotency key, which is unique in
+// wallet_transactions, so the debit can never be returned twice.
+func compensatePayoutDebit(payoutID uuid.UUID, reason string) error {
 	return postgres.DB.Transaction(func(tx *gorm.DB) error {
 		var p models.Payout
-		if err := tx.Raw("SELECT * FROM payouts WHERE id = ? FOR UPDATE", payoutID).
-			Scan(&p).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", payoutID).
+			First(&p).Error; err != nil {
 			return fmt.Errorf("lock payout: %w", err)
 		}
-		if p.Status == models.PayoutStatusFailed || p.Status == models.PayoutStatusReversed {
-			return nil // the webhook path already reversed this debit
+		// Only a payout whose debit is still reserved may be reversed. A payout the
+		// provider paid (paid/processing) or one already reversed must never be
+		// re-credited — that is the double payout PAY-001 fixes.
+		if p.Status != models.PayoutStatusPending && p.Status != models.PayoutStatusReconciliationRequired {
+			return nil
 		}
 
 		if err := tx.Model(&models.Payout{}).
@@ -283,12 +327,14 @@ func (s *WalletWithdrawalService) compensateFailedPayout(
 		}
 
 		var w models.Wallet
-		if err := tx.Raw("SELECT * FROM wallets WHERE id = ? FOR UPDATE", walletDBID).
-			Scan(&w).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ?", p.UserID).
+			First(&w).Error; err != nil {
 			return fmt.Errorf("lock wallet: %w", err)
 		}
-		newAvailable := w.AvailableBalanceMinor + amountMinor
-		totalWithdrawn := w.TotalWithdrawnMinor - amountMinor
+
+		newAvailable := w.AvailableBalanceMinor + p.Amount
+		totalWithdrawn := w.TotalWithdrawnMinor - p.Amount
 		if totalWithdrawn < 0 {
 			totalWithdrawn = 0 // chk_wallet_balances_nonneg
 		}
@@ -304,9 +350,9 @@ func (s *WalletWithdrawalService) compensateFailedPayout(
 
 		return tx.Create(&models.WalletTransaction{
 			WalletID:          w.ID,
-			UserID:            userUUID,
+			UserID:            p.UserID,
 			Type:              models.WalletTxTypeWithdrawalFailed,
-			AmountMinor:       amountMinor,
+			AmountMinor:       p.Amount,
 			BalanceAfterMinor: newAvailable,
 			Currency:          w.Currency,
 			Reference:         payoutID.String(),
@@ -314,6 +360,26 @@ func (s *WalletWithdrawalService) compensateFailedPayout(
 			IdempotencyKey:    "payout:" + payoutID.String() + ":reversal",
 		}).Error
 	})
+}
+
+// markPayoutReconciliationRequired parks a payout whose provider outcome is
+// unknown. The Step-A debit stays committed: the money must not return to the
+// user's available balance until the provider lookup (or a confirmed
+// failed/reversed webhook) proves no payout exists.
+func markPayoutReconciliationRequired(payoutID uuid.UUID, reason string) error {
+	res := postgres.DB.Model(&models.Payout{}).
+		Where("id = ? AND status = ?", payoutID, models.PayoutStatusPending).
+		Updates(map[string]interface{}{
+			"status":         models.PayoutStatusReconciliationRequired,
+			"failure_reason": reason,
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // ============================================================

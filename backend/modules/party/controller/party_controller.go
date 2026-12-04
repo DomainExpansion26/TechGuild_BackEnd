@@ -120,14 +120,18 @@ func GetPartyInvitationsHandler(
 	ctx context.Context,
 	input *partydto.GetPartyInvitationsInput,
 ) (*partydto.GetPartyInvitationsOutput, error) {
-	if _, err := utils.GetUserIDFromHumaContext(ctx); err != nil {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
 	partyService := partysvc.NewPartyService()
 
-	res, err := partyService.GetInvitations(input.PartyID)
+	res, err := partyService.GetInvitations(userID, input.PartyID)
 	if err != nil {
+		if err.Error() == "unauthorized" {
+			return nil, huma.Error403Forbidden(err.Error())
+		}
 		return nil, huma.Error404NotFound(err.Error())
 	}
 

@@ -106,8 +106,10 @@ func (s *RefundService) RequestRefund(
 		return nil, apperrors.ErrRefMilestoneNotFound
 	}
 
-	// ---- 2. Idempotency check ----
-	existingRefund, err := s.refundRepo.GetByIdempotencyKey(req.IdempotencyKey)
+	// ---- 2. Idempotency check (SEC-003: quest-scoped — Refund has no
+	// user_id column, but quest.ClientID == caller was verified above, so
+	// another client's key is indistinguishable from "not found") ----
+	existingRefund, err := s.refundRepo.GetByIdempotencyKey(req.IdempotencyKey, questUUID)
 	if err == nil && existingRefund != nil {
 		return s.buildRefundResponseFromExisting(existingRefund, milestone, questUUID)
 	}
@@ -350,6 +352,12 @@ func (s *RefundService) RequestRefund(
 	})
 
 	if err != nil {
+		// SEC-003: uniq_refund_idem is globally unique — a cross-user key
+		// collision surfaces here as a duplicate-index error. Return a safe
+		// conflict with no data about the other user.
+		if utils.IsIdempotencyConflict(err) {
+			return nil, apperrors.ErrIdempotencyKeyConflict
+		}
 		log.Printf("Refund TX failed for milestone=%s: %v", milestoneUUID, err)
 		return nil, fmt.Errorf("failed to process refund: %w", err)
 	}

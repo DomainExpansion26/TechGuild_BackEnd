@@ -116,8 +116,9 @@ func (s *MilestoneFundingService) FundMilestone(
 		return nil, apperrors.ErrFundMilestoneNotFound
 	}
 
-	// ---- 2. Idempotency FIRST ----
-	existing, err := s.paymentRepo.GetByIdempotencyKey(req.IdempotencyKey)
+	// ---- 2. Idempotency FIRST (SEC-003: user-scoped — another client's key
+	// must be indistinguishable from "not found"; never resolve their row) ----
+	existing, err := s.paymentRepo.GetByIdempotencyKey(req.IdempotencyKey, userUUID)
 	if err == nil && existing != nil {
 		return s.buildFundResponseFromExisting(existing)
 	}
@@ -424,6 +425,12 @@ func (s *MilestoneFundingService) FundMilestone(
 	})
 
 	if err != nil {
+		// SEC-003: uniq_payment_idem is globally unique — a cross-user key
+		// collision surfaces here as a duplicate-index error. Return a safe
+		// conflict with no data about the other user.
+		if utils.IsIdempotencyConflict(err) {
+			return nil, apperrors.ErrIdempotencyKeyConflict
+		}
 		log.Printf("Fund TX failed for milestone=%s: %v", milestoneUUID, err)
 		return nil, fmt.Errorf("failed to persist funding: %w", err)
 	}

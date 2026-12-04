@@ -72,7 +72,13 @@ func (s *PartyService) GetMembers(
 }
 
 // get invitations(new)
+//
+// SEC-003 item 5: invitations carry invited user IDs, messages and statuses for
+// the party's recruiting pipeline, so only the party leader or an active member
+// may read them. Any other authenticated caller is rejected — there is no
+// membership-independent read path.
 func (s *PartyService) GetInvitations(
+	userID string,
 	partyID string,
 ) (*partydto.PartyInvitationListResponse, error) {
 	id, err := uuid.Parse(partyID)
@@ -83,6 +89,17 @@ func (s *PartyService) GetInvitations(
 	party, err := s.partyRepo.FindByID(id)
 	if err != nil {
 		return nil, errors.New("party not found")
+	}
+
+	callerUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.New("unauthorized")
+	}
+	if party.LeaderID != callerUUID {
+		member, err := s.partyRepo.FindMember(party.ID, callerUUID)
+		if err != nil || member.Status != models.MemberActive {
+			return nil, errors.New("unauthorized")
+		}
 	}
 
 	invitations, err := s.partyRepo.GetInvitations(party.ID)

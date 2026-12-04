@@ -8,7 +8,13 @@ import (
 	"github.com/google/uuid"
 )
 
-var temp2FATokenSecret = []byte(getEnvOrPanic("TWO_FACTOR_TEMP_TOKEN_SECRET")) // separate secret from access/refresh
+// temp2FATokenSecret returns the HMAC secret for temporary 2FA tokens, loaded
+// lazily from TWO_FACTOR_TEMP_TOKEN_SECRET (separate secret from access/refresh
+// JWTs). No fallback: a missing or empty secret panics. Tests inject their own
+// value via t.Setenv.
+func temp2FATokenSecret() []byte {
+	return []byte(requireEnv("TWO_FACTOR_TEMP_TOKEN_SECRET"))
+}
 
 const Temporary2FATokenTTL = 5 * time.Minute
 
@@ -29,7 +35,7 @@ func GenerateTemporary2FAToken(userID string) (string, error) {
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(temp2FATokenSecret)
+	return token.SignedString(temp2FATokenSecret())
 }
 
 func ValidateTemporary2FATokenWithJTI(tokenStr string) (uuid.UUID, string, time.Time, error) {
@@ -38,7 +44,7 @@ func ValidateTemporary2FATokenWithJTI(tokenStr string) (uuid.UUID, string, time.
 		tokenStr,
 		claims,
 		func(t *jwt.Token) (interface{}, error) {
-			return temp2FATokenSecret, nil
+			return temp2FATokenSecret(), nil
 		},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 	)

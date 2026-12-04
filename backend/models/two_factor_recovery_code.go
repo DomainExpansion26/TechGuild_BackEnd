@@ -9,7 +9,7 @@ import (
 )
 
 type UserRecoveryCode struct {
-	ID     uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey"`
+	ID     uuid.UUID `gorm:"type:uuid;primaryKey"`
 	UserID uuid.UUID `gorm:"type:uuid;not null;index"`
 
 	CodeHash string `gorm:"type:text;not null"`
