@@ -17,7 +17,7 @@ const (
 )
 
 type UserTwoFactorAuthentication struct {
-	ID     uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey"`
+	ID     uuid.UUID `gorm:"type:uuid;primaryKey"`
 	UserID uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"`
 
 	SecretEncrypted string      `gorm:"type:text;not null"`

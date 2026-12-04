@@ -17,7 +17,11 @@ type PaymentRepository interface {
 	GetByID(id uuid.UUID) (*models.Payment, error)
 	GetByIDForUpdate(id uuid.UUID) (*models.Payment, error)
 	GetByProviderPaymentID(provider, providerPaymentID string) (*models.Payment, error)
-	GetByIdempotencyKey(key string) (*models.Payment, error)
+	// GetByIdempotencyKey is user-scoped (SEC-003): a client may only resolve
+	// their own idempotency key. Another user's key is indistinguishable from
+	// "not found" here; a colliding insert is rejected by uniq_payment_idem
+	// and mapped to a safe conflict error by the service.
+	GetByIdempotencyKey(key string, userID uuid.UUID) (*models.Payment, error)
 	UpdateStatus(id uuid.UUID, status models.PaymentStatus) error
 	MarkCaptured(id uuid.UUID, providerPaymentID string) error
 	MarkFailed(id uuid.UUID, reason string) error
@@ -86,9 +90,9 @@ func (r *paymentRepository) GetByIDForUpdate(id uuid.UUID) (*models.Payment, err
 	return &p, nil
 }
 
-func (r *paymentRepository) GetByIdempotencyKey(key string) (*models.Payment, error) {
+func (r *paymentRepository) GetByIdempotencyKey(key string, userID uuid.UUID) (*models.Payment, error) {
 	var p models.Payment
-	err := r.db.Where("idempotency_key = ?", key).First(&p).Error
+	err := r.db.Where("idempotency_key = ? AND user_id = ?", key, userID).First(&p).Error
 	if err != nil {
 		return nil, err
 	}

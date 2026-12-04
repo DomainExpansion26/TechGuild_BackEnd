@@ -83,7 +83,12 @@ func mapWithdrawalError(err error) error {
 		return huma.Error400BadRequest(err.Error())
 	case errors.Is(err, apperrors.ErrWDProviderFailed):
 		return huma.Error502BadGateway(err.Error())
-	case errors.Is(err, apperrors.ErrWDDuplicate):
+	case errors.Is(err, apperrors.ErrWDReconciliationRequired):
+		// PAY-001: the provider call ended with an unknown outcome. The withdrawal
+		// is not failed — the debit is held until reconciliation resolves it.
+		return huma.Error502BadGateway(err.Error())
+	case errors.Is(err, apperrors.ErrWDDuplicate),
+		errors.Is(err, apperrors.ErrIdempotencyKeyConflict):
 		return huma.Error409Conflict(err.Error())
 	default:
 		return huma.Error500InternalServerError(err.Error())

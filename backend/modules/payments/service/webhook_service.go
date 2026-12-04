@@ -14,6 +14,7 @@ import (
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 
+	"github.com/google/uuid"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -260,22 +261,30 @@ func (s *WebhookService) handleFundAccountFailed(event *paymentprovider.WebhookE
 
 func (s *WebhookService) handlePayoutProcessed(event *paymentprovider.WebhookEvent) error {
 	payoutID := extractPayoutID(event.Raw)
-	if payoutID == "" {
-		return nil
-	}
-	payoutRepo := walletrepo.NewPayoutRepository()
-	p, err := payoutRepo.GetByProviderPayoutID("razorpay", payoutID)
+	p, err := s.resolvePayoutForEvent(event)
 	if err != nil || p == nil {
 		log.Printf("razorpay: payout.processed id=%s — no matching payout row", payoutID)
 		return nil
 	}
 	// Only an in-flight payout may become paid: a late `processed` must never
-	// resurrect a payout that was already failed or reversed.
-	if p.Status != models.PayoutStatusPending && p.Status != models.PayoutStatusProcessing {
+	// resurrect a payout that was already failed or reversed. A payout parked in
+	// reconciliation_required is still in flight — the provider has just told us
+	// it paid it, so the reserved debit is a real payout after all (PAY-001).
+	if p.Status != models.PayoutStatusPending &&
+		p.Status != models.PayoutStatusProcessing &&
+		p.Status != models.PayoutStatusReconciliationRequired {
 		log.Printf("razorpay: payout.processed id=%s ignored (status=%s)", payoutID, p.Status)
 		return nil
 	}
-	if err := payoutRepo.MarkPaid(p.ID); err != nil {
+
+	updates := map[string]interface{}{
+		"status":       models.PayoutStatusPaid,
+		"processed_at": time.Now(),
+	}
+	if payoutID != "" {
+		updates["provider_payout_id"] = payoutID
+	}
+	if err := postgres.DB.Model(&models.Payout{}).Where("id = ?", p.ID).Updates(updates).Error; err != nil {
 		return fmt.Errorf("mark payout paid: %w", err)
 	}
 	return nil
@@ -284,33 +293,78 @@ func (s *WebhookService) handlePayoutProcessed(event *paymentprovider.WebhookEve
 func (s *WebhookService) handlePayoutFailed(event *paymentprovider.WebhookEvent) error {
 	payoutID := extractPayoutID(event.Raw)
 	reason := extractPayoutFailureReason(event.Raw)
-	if payoutID == "" {
+	p, err := s.resolvePayoutForEvent(event)
+	if err != nil || p == nil {
+		log.Printf("razorpay: payout.failed id=%s — no matching payout row", payoutID)
 		return nil
 	}
 	log.Printf("razorpay: payout.failed id=%s reason=%s", payoutID, reason)
-	return s.reversePayout(payoutID, models.PayoutStatusFailed, reason)
+	return reverseResolvedPayout(p, payoutID, models.PayoutStatusFailed, reason)
 }
 
 func (s *WebhookService) handlePayoutReversed(event *paymentprovider.WebhookEvent) error {
 	payoutID := extractPayoutID(event.Raw)
-	if payoutID == "" {
+	p, err := s.resolvePayoutForEvent(event)
+	if err != nil || p == nil {
+		log.Printf("razorpay: payout.reversed id=%s — no matching payout row", payoutID)
 		return nil
 	}
 	log.Printf("razorpay: payout.reversed id=%s", payoutID)
-	return s.reversePayout(payoutID, models.PayoutStatusReversed, "payout reversed by provider")
+	return reverseResolvedPayout(p, payoutID, models.PayoutStatusReversed, "payout reversed by provider")
 }
 
-// reversePayout returns a failed/reversed payout's money to the user's available
-// balance. It shares its idempotency key with the synchronous compensation path and
-// re-checks status under a row lock, so the two can never both re-credit the debit.
-func (s *WebhookService) reversePayout(providerPayoutID string, target models.PayoutStatus, reason string) error {
+// resolvePayoutForEvent maps a RazorpayX payout event onto our payout row.
+//
+// provider_payout_id is the normal key. A payout whose create call timed out has
+// no provider id stored — we sent our own payout id as reference_id, and the
+// event carries it back, so the row can still be resolved (PAY-001). A stored
+// provider id that contradicts the event means the event belongs to a different
+// payout and is ignored.
+func (s *WebhookService) resolvePayoutForEvent(event *paymentprovider.WebhookEvent) (*models.Payout, error) {
 	payoutRepo := walletrepo.NewPayoutRepository()
-	p, err := payoutRepo.GetByProviderPayoutID("razorpay", providerPayoutID)
-	if err != nil || p == nil {
-		log.Printf("razorpay: payout %s id=%s — no matching payout row", target, providerPayoutID)
-		return nil
+
+	providerPayoutID := extractPayoutID(event.Raw)
+	if providerPayoutID != "" {
+		p, err := payoutRepo.GetByProviderPayoutID("razorpay", providerPayoutID)
+		if err == nil && p != nil {
+			return p, nil
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 	}
 
+	referenceID := extractPayoutReferenceID(event.Raw)
+	if referenceID == "" {
+		return nil, nil
+	}
+	id, err := uuid.Parse(referenceID)
+	if err != nil {
+		return nil, nil
+	}
+	p, err := payoutRepo.GetByID(id)
+	if err != nil || p == nil {
+		return nil, nil
+	}
+	if p.Provider != "razorpay" {
+		return nil, nil
+	}
+	if p.ProviderPayoutID != nil && *p.ProviderPayoutID != "" && *p.ProviderPayoutID != providerPayoutID {
+		return nil, nil
+	}
+	return p, nil
+}
+
+// reverseResolvedPayout returns a failed/reversed payout's money to the user's
+// available balance. It shares its idempotency key with the synchronous
+// compensation path and re-checks status under a row lock, so the two can never
+// both re-credit the debit.
+func reverseResolvedPayout(
+	p *models.Payout,
+	providerPayoutID string,
+	target models.PayoutStatus,
+	reason string,
+) error {
 	return postgres.DB.Transaction(func(tx *gorm.DB) error {
 		var locked models.Payout
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -319,15 +373,21 @@ func (s *WebhookService) reversePayout(providerPayoutID string, target models.Pa
 			return fmt.Errorf("lock payout: %w", err)
 		}
 		if locked.Status == models.PayoutStatusFailed || locked.Status == models.PayoutStatusReversed {
-			return nil // already reversed (sync path or an earlier webhook)
+			return nil // already reversed (sync path, reconciliation or an earlier webhook)
 		}
 
+		updates := map[string]interface{}{
+			"status":         target,
+			"failure_reason": reason,
+		}
+		// A payout parked by a timed-out create has no provider id yet: keep the
+		// one the event finally gave us.
+		if providerPayoutID != "" && (locked.ProviderPayoutID == nil || *locked.ProviderPayoutID == "") {
+			updates["provider_payout_id"] = providerPayoutID
+		}
 		if err := tx.Model(&models.Payout{}).
 			Where("id = ?", locked.ID).
-			Updates(map[string]interface{}{
-				"status":         target,
-				"failure_reason": reason,
-			}).Error; err != nil {
+			Updates(updates).Error; err != nil {
 			return fmt.Errorf("mark payout %s: %w", target, err)
 		}
 
@@ -360,7 +420,7 @@ func (s *WebhookService) reversePayout(providerPayoutID string, target models.Pa
 			AmountMinor:       locked.Amount,
 			BalanceAfterMinor: newAvailable,
 			Currency:          w.Currency,
-			Reference:         providerPayoutID,
+			Reference:         locked.ID.String(),
 			Description:       "Withdrawal reversed: funds returned",
 			IdempotencyKey:    fmt.Sprintf("payout:%s:reversal", locked.ID),
 		}).Error
@@ -488,6 +548,23 @@ func extractPaymentFailureReason(raw map[string]any) string {
 		}
 	}
 	return ""
+}
+
+func extractPayoutReferenceID(raw map[string]any) string {
+	payload, ok := raw["payload"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	payout, ok := payload["payout"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	entity, ok := payout["entity"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	ref, _ := entity["reference_id"].(string)
+	return ref
 }
 
 func extractPayoutID(raw map[string]any) string {

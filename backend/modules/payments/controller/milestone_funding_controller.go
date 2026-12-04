@@ -110,7 +110,8 @@ func mapFundingError(err error) error {
 	case errors.Is(err, apperrors.ErrFundInvalidSignature):
 		return huma.Error401Unauthorized(err.Error())
 
-	case errors.Is(err, apperrors.ErrFundAlreadyFunded):
+	case errors.Is(err, apperrors.ErrFundAlreadyFunded),
+		errors.Is(err, apperrors.ErrIdempotencyKeyConflict):
 		return huma.Error409Conflict(err.Error())
 
 	case errors.Is(err, apperrors.ErrFundProviderFailed),

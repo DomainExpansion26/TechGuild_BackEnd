@@ -26,6 +26,7 @@ import (
 	questboardrt "techguild-backend/modules/questboard/routes"
 	taskmanagementrt "techguild-backend/modules/taskmanagement/routes"
 	walletctl "techguild-backend/modules/wallet/controller"
+	walletjobs "techguild-backend/modules/wallet/jobs"
 	walletrepo "techguild-backend/modules/wallet/repository"
 	walletrt "techguild-backend/modules/wallet/routes"
 	walletsvc "techguild-backend/modules/wallet/service"
@@ -136,6 +137,10 @@ func main() {
 	milestoneReleaseController := paymentsctl.NewMilestoneReleaseController(cfg, paymentProvider)
 
 	paymentsjobs.StartReconciliationJob(cfg, milestoneFundingService)
+
+	// PAY-001: withdrawals whose provider outcome is unknown (timeout/5xx) are
+	// parked in reconciliation_required and resolved here by provider lookup.
+	walletjobs.StartPayoutReconciliationJob(paymentProvider, cfg.ReconciliationIntervalSeconds)
 
 	// KYC stale-pending escalator cron (manual review only; never auto-approves)
 	kycjobs.StartStalePendingEscalator(verificationService)

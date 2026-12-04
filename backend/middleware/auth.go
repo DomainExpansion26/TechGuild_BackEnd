@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 )
 
 type Claims struct {
@@ -20,6 +22,15 @@ type Claims struct {
 	SessionID string `json:"session_id"`
 	Type      string `json:"type"`
 	jwt.RegisteredClaims
+}
+
+// accountRecoveryPaths lists endpoints a non-active account must still be able
+// to reach with a valid token (account-recovery flows). Exact path match.
+// The 2FA login-completion endpoints are currently public (temp-token auth),
+// but they stay allow-listed in case they move behind this middleware.
+var accountRecoveryPaths = map[string]struct{}{
+	"/auth/2fa/verify-login":         {},
+	"/auth/2fa/verify-recovery-code": {},
 }
 
 func AuthMiddlewareHuma(api huma.API) func(ctx huma.Context, next func(huma.Context)) {
@@ -98,6 +109,29 @@ func AuthMiddlewareHuma(api huma.API) func(ctx huma.Context, next func(huma.Cont
 						return
 					}
 				}
+			}
+		}
+
+		// ✅ Authoritative user-status check (SEC-004): a still-valid access
+		// token must not keep working for suspended / deactivated / deleted
+		// accounts. Fail-closed: DB unavailable → 503, unknown user → 401.
+		if _, recovery := accountRecoveryPaths[ctx.URL().Path]; !recovery {
+			if postgres.DB == nil {
+				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
+				return
+			}
+			var user models.User
+			if err := postgres.DB.Select("id", "status").Where("id = ?", claims.UserID).First(&user).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					huma.WriteErr(api, ctx, http.StatusUnauthorized, "Account no longer exists")
+					return
+				}
+				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
+				return
+			}
+			if user.Status != models.StatusActive {
+				huma.WriteErr(api, ctx, http.StatusForbidden, "Account is not active")
+				return
 			}
 		}
 

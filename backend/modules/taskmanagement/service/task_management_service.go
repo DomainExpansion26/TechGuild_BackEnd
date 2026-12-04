@@ -906,6 +906,12 @@ func (s *taskManagementService) CreateMilestoneTask(clientIDStr, milestoneIDStr 
 		if err != nil {
 			return nil, apperrors.ErrTMDInvalidAssignee
 		}
+		// SEC-003 item 7: a well-formed UUID is not enough — the assignee must
+		// actually belong to this quest (assigned freelancer or an active member
+		// of the accepted party), otherwise tasks are attributed to strangers.
+		if err := s.validateTaskAssignee(quest, parsed); err != nil {
+			return nil, err
+		}
 		assigneeUUID = &parsed
 	} else if quest.AssignedFreelancerID != nil {
 		assigneeUUID = quest.AssignedFreelancerID
@@ -1188,6 +1194,21 @@ func calculateMilestoneProgress(m models.QuestMilestone) int {
 	default:
 		return 0
 	}
+}
+
+// validateTaskAssignee rejects an assignee who is neither the quest's assigned
+// freelancer nor an active member of the quest's accepted party (SEC-003 item 7).
+func (s *taskManagementService) validateTaskAssignee(quest *models.Quest, assigneeID uuid.UUID) error {
+	if quest.AssignedFreelancerID != nil && *quest.AssignedFreelancerID == assigneeID {
+		return nil
+	}
+	if quest.AcceptedPartyID != nil && s.partyRepo != nil {
+		if member, err := s.partyRepo.FindMember(*quest.AcceptedPartyID, assigneeID); err == nil &&
+			member != nil && member.Status == models.MemberActive {
+			return nil
+		}
+	}
+	return apperrors.ErrTMDInvalidAssignee
 }
 
 // authorizeTaskWrite lets the client write tasks unconditionally, the assigned

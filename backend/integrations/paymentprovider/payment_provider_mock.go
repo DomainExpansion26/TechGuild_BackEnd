@@ -204,14 +204,17 @@ func (m *MockPaymentProvider) ReleaseEscrow(req EscrowReleaseRequest) (*EscrowRe
 // ============================================================
 
 func (m *MockPaymentProvider) CreatePayout(req PayoutRequest) (*PayoutResult, error) {
+	// Every mock failure is a definite rejection: the mock answers locally, so
+	// nothing can be pending at a real provider. Typed this way so the withdrawal
+	// path compensates instead of parking the payout for reconciliation.
 	if m.SimulateFailure {
-		return nil, apperrors.ErrProviderUnavailable
+		return nil, &ProviderRejectionError{Provider: "mock", Message: "simulated provider failure"}
 	}
 	if req.Amount <= 0 {
-		return nil, errors.New("mock: payout amount must be positive")
+		return nil, &ProviderRejectionError{Provider: "mock", Message: "payout amount must be positive"}
 	}
 	if req.ProviderFundAccountID == "" {
-		return nil, errors.New("mock: payout requires fund_account_id")
+		return nil, &ProviderRejectionError{Provider: "mock", Message: "payout requires fund_account_id"}
 	}
 	return &PayoutResult{
 		ProviderPayoutID: "mock_po_" + shortID(),
@@ -219,6 +222,15 @@ func (m *MockPaymentProvider) CreatePayout(req PayoutRequest) (*PayoutResult, er
 		Amount:           req.Amount,
 		Currency:         req.Currency,
 	}, nil
+}
+
+// GetPayoutByReference — the mock keeps no payout store, so the only truthful
+// answer is "no payout for this reference".
+func (m *MockPaymentProvider) GetPayoutByReference(referenceID string) (*PayoutResult, error) {
+	if m.SimulateFailure {
+		return nil, apperrors.ErrProviderUnavailable
+	}
+	return nil, apperrors.ErrProviderPayoutNotFound
 }
 
 // ============================================================

@@ -7,8 +7,18 @@ import (
 	"gorm.io/gorm"
 )
 
+// BeforeCreate fills the primary key the same way every other model in this
+// package does, so sessions can be created against any SQL backend (the
+// gen_random_uuid() DDL default only exists on Postgres).
+func (s *UserSession) BeforeCreate(tx *gorm.DB) error {
+	if s.ID == uuid.Nil {
+		s.ID = uuid.New()
+	}
+	return nil
+}
+
 type UserSession struct {
-	ID           uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey"`
+	ID           uuid.UUID `gorm:"type:uuid;primaryKey"`
 	UserID       uuid.UUID `gorm:"type:uuid;not null"`
 	RefreshToken string    `gorm:"type:text;not null"`
 	Device       string    `gorm:"size:255"`
