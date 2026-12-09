@@ -148,26 +148,60 @@ func LoadConfig() (*Config, error) {
 	return cfg, nil
 }
 
-// validateProductionSecrets fails closed in production when TWO_FACTOR_ENCRYPTION_KEY,
-// TWO_FACTOR_TEMP_TOKEN_SECRET, or HASH_SALT is missing or empty, and when
-// TWO_FACTOR_ENCRYPTION_KEY is not a valid base64-encoded 32-byte AES-256 key.
-// Non-production processes (development, tests) are not blocked; tests inject
-// their own values and there is no fallback in the production code paths.
+// validateProductionSecrets fails closed in production when any required secret
+// is missing or empty, still holds a .env.example placeholder, or is too weak to
+// be usable: JWT_* secrets must be at least 32 bytes, BANK_DETAILS_ENCRYPTION_KEY
+// exactly 32 bytes, and TWO_FACTOR_ENCRYPTION_KEY valid base64 decoding to 32
+// bytes. Non-production processes (development, tests) are not blocked; tests
+// inject their own values and there is no fallback in the production code paths.
 func validateProductionSecrets() error {
 	if !isProductionEnv() {
 		return nil
 	}
 
+	required := []string{
+		"JWT_ACCESS_SECRET",
+		"JWT_REFRESH_SECRET",
+		"PASSWORD_RESET_SECRET",
+		"TWO_FACTOR_ENCRYPTION_KEY",
+		"TWO_FACTOR_TEMP_TOKEN_SECRET",
+		"HASH_SALT",
+		"BANK_DETAILS_ENCRYPTION_KEY",
+	}
+
 	var missing []string
-	for _, key := range []string{"TWO_FACTOR_ENCRYPTION_KEY", "TWO_FACTOR_TEMP_TOKEN_SECRET", "HASH_SALT"} {
-		if strings.TrimSpace(os.Getenv(key)) == "" {
+	for _, key := range required {
+		v := strings.TrimSpace(os.Getenv(key))
+		if v == "" {
 			missing = append(missing, key)
+			continue
+		}
+		if strings.HasPrefix(v, "CHANGE_ME") {
+			return fmt.Errorf(
+				"[config] %s still holds the .env.example placeholder value; set a real secret",
+				key,
+			)
 		}
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf(
 			"[config] missing required secrets in production: %s must be set (see .env.production.example)",
 			strings.Join(missing, ", "),
+		)
+	}
+
+	for _, key := range []string{"JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET", "PASSWORD_RESET_SECRET"} {
+		if len(strings.TrimSpace(os.Getenv(key))) < 32 {
+			return fmt.Errorf(
+				"[config] %s must be at least 32 bytes in production (generate with: openssl rand -hex 48)",
+				key,
+			)
+		}
+	}
+
+	if len(os.Getenv("BANK_DETAILS_ENCRYPTION_KEY")) != 32 {
+		return fmt.Errorf(
+			"[config] BANK_DETAILS_ENCRYPTION_KEY must be exactly 32 bytes in production (generate with: openssl rand -base64 24)",
 		)
 	}
 

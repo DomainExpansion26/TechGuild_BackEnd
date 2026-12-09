@@ -69,3 +69,30 @@ func TestHashBusinessPAN_DeterministicAndDistinct(t *testing.T) {
 		t.Fatalf("different PANs produced the same hash: %q", first)
 	}
 }
+
+// SEC-001 regression: an empty HASH_SALT must never silently degrade to an
+// unsalted SHA-256 of the government ID / PAN.
+
+func TestHashGovtID_EmptySaltPanics(t *testing.T) {
+	t.Setenv("HASH_SALT", "")
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("HashGovtID must panic when HASH_SALT is missing or empty (no unsalted fallback)")
+		}
+	}()
+
+	HashGovtID("ABCDE1234F")
+}
+
+func TestHashBusinessPAN_EmptySaltPanics(t *testing.T) {
+	t.Setenv("HASH_SALT", "")
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("HashBusinessPAN must panic when HASH_SALT is missing or empty (no unsalted fallback)")
+		}
+	}()
+
+	HashBusinessPAN("AAAPZ1234C")
+}
