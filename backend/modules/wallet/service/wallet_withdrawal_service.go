@@ -348,7 +348,7 @@ func compensatePayoutDebit(payoutID uuid.UUID, reason string) error {
 			return fmt.Errorf("re-credit wallet: %w", err)
 		}
 
-		return tx.Create(&models.WalletTransaction{
+		if err := tx.Create(&models.WalletTransaction{
 			WalletID:          w.ID,
 			UserID:            p.UserID,
 			Type:              models.WalletTxTypeWithdrawalFailed,
@@ -358,6 +358,21 @@ func compensatePayoutDebit(payoutID uuid.UUID, reason string) error {
 			Reference:         payoutID.String(),
 			Description:       "Withdrawal failed: funds returned",
 			IdempotencyKey:    "payout:" + payoutID.String() + ":reversal",
+		}).Error; err != nil {
+			return err
+		}
+
+		// Compensating ledger entry so the immutable ledger reconciles with the
+		// wallet after the reversal (PAY-001). The original withdrawal wrote a
+		// negative TxTypeWithdrawal row; this positive adjustment reverses it.
+		return tx.Create(&models.PaymentTransaction{
+			TransactionType: models.TxTypeAdjustment,
+			Amount:          p.Amount,
+			Currency:        w.Currency,
+			Provider:        p.Provider,
+			Reference:       payoutID.String(),
+			IdempotencyKey:  "payout:" + payoutID.String() + ":reversal:ledger",
+			CreatedAt:       time.Now(),
 		}).Error
 	})
 }
