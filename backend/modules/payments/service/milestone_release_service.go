@@ -212,7 +212,8 @@ func (s *MilestoneReleaseService) ReleaseMilestone(
 	}
 
 	// Replay of an already-completed release carrying the same idempotency key.
-	if prior, err := s.escrowRepo.GetByReleaseIdempotencyKey(req.IdempotencyKey); err == nil && prior != nil && prior.Status == models.EscrowStatusReleased {
+	// Scope the lookup to this milestone so another quest's key never replays here.
+	if prior, err := s.escrowRepo.GetByReleaseIdempotencyKey(milestoneUUID, req.IdempotencyKey); err == nil && prior != nil && prior.Status == models.EscrowStatusReleased {
 		return s.buildReleaseResponseFromExisting(milestone, questUUID)
 	}
 

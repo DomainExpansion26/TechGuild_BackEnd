@@ -266,28 +266,41 @@ func (s *WebhookService) handlePayoutProcessed(event *paymentprovider.WebhookEve
 		log.Printf("razorpay: payout.processed id=%s — no matching payout row", payoutID)
 		return nil
 	}
-	// Only an in-flight payout may become paid: a late `processed` must never
-	// resurrect a payout that was already failed or reversed. A payout parked in
-	// reconciliation_required is still in flight — the provider has just told us
-	// it paid it, so the reserved debit is a real payout after all (PAY-001).
-	if p.Status != models.PayoutStatusPending &&
-		p.Status != models.PayoutStatusProcessing &&
-		p.Status != models.PayoutStatusReconciliationRequired {
-		log.Printf("razorpay: payout.processed id=%s ignored (status=%s)", payoutID, p.Status)
-		return nil
-	}
 
-	updates := map[string]interface{}{
-		"status":       models.PayoutStatusPaid,
-		"processed_at": time.Now(),
-	}
-	if payoutID != "" {
-		updates["provider_payout_id"] = payoutID
-	}
-	if err := postgres.DB.Model(&models.Payout{}).Where("id = ?", p.ID).Updates(updates).Error; err != nil {
-		return fmt.Errorf("mark payout paid: %w", err)
-	}
-	return nil
+	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+		// Lock the payout row before deciding, exactly like the reversal path
+		// (reverseResolvedPayout). Without the lock a concurrent payout.failed/
+		// reversed could commit between the status check and the update, leaving
+		// a reversed payout marked paid (PAY-003).
+		var locked models.Payout
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", p.ID).
+			First(&locked).Error; err != nil {
+			return fmt.Errorf("lock payout: %w", err)
+		}
+		// Only an in-flight payout may become paid: a late `processed` must never
+		// resurrect a payout that was already failed or reversed. A payout parked in
+		// reconciliation_required is still in flight — the provider has just told us
+		// it paid it, so the reserved debit is a real payout after all (PAY-001).
+		if locked.Status != models.PayoutStatusPending &&
+			locked.Status != models.PayoutStatusProcessing &&
+			locked.Status != models.PayoutStatusReconciliationRequired {
+			log.Printf("razorpay: payout.processed id=%s ignored (status=%s)", payoutID, locked.Status)
+			return nil
+		}
+
+		updates := map[string]interface{}{
+			"status":       models.PayoutStatusPaid,
+			"processed_at": time.Now(),
+		}
+		if payoutID != "" {
+			updates["provider_payout_id"] = payoutID
+		}
+		if err := tx.Model(&models.Payout{}).Where("id = ?", locked.ID).Updates(updates).Error; err != nil {
+			return fmt.Errorf("mark payout paid: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *WebhookService) handlePayoutFailed(event *paymentprovider.WebhookEvent) error {
@@ -413,7 +426,7 @@ func reverseResolvedPayout(
 			return fmt.Errorf("re-credit wallet: %w", err)
 		}
 
-		return tx.Create(&models.WalletTransaction{
+		if err := tx.Create(&models.WalletTransaction{
 			WalletID:          w.ID,
 			UserID:            locked.UserID,
 			Type:              models.WalletTxTypeWithdrawalFailed,
@@ -423,7 +436,20 @@ func reverseResolvedPayout(
 			Reference:         locked.ID.String(),
 			Description:       "Withdrawal reversed: funds returned",
 			IdempotencyKey:    fmt.Sprintf("payout:%s:reversal", locked.ID),
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+
+		// Compensating ledger entry so the immutable ledger reconciles with the
+		// wallet after the reversal (PAY-001).
+		return NewPaymentLedgerService().Append(tx, LedgerEntry{
+			TransactionType: models.TxTypeAdjustment,
+			Amount:          locked.Amount,
+			Currency:        w.Currency,
+			Provider:        locked.Provider,
+			Reference:       locked.ID.String(),
+			IdempotencyKey:  fmt.Sprintf("payout:%s:reversal:ledger", locked.ID),
+		})
 	})
 }
 
@@ -445,11 +471,35 @@ func (s *WebhookService) handleRefundProcessed(event *paymentprovider.WebhookEve
 	if ref.Status == models.RefundStatusCompleted {
 		return nil
 	}
-	if err := refundRepo.MarkCompleted(ref.ID); err != nil {
-		return fmt.Errorf("mark refund completed: %w", err)
-	}
-	log.Printf("razorpay: refund %s marked completed", ref.ID)
-	return nil
+
+	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+		// Lock the refund row so a concurrent refund.failed cannot interleave.
+		var locked models.Refund
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", ref.ID).
+			First(&locked).Error; err != nil {
+			return fmt.Errorf("lock refund: %w", err)
+		}
+		if locked.Status == models.RefundStatusCompleted {
+			return nil
+		}
+		// A refund only reaches `processing` while the escrow and milestone are
+		// parked in refund_pending (PAY-002): finish the terminal transitions
+		// here, then flip the refund row to completed.
+		if err := applyRefundFinalizationTx(tx, &locked); err != nil {
+			return err
+		}
+		if err := tx.Model(&models.Refund{}).
+			Where("id = ?", locked.ID).
+			Updates(map[string]interface{}{
+				"status":       models.RefundStatusCompleted,
+				"completed_at": time.Now(),
+			}).Error; err != nil {
+			return fmt.Errorf("mark refund completed: %w", err)
+		}
+		log.Printf("razorpay: refund %s finalized as completed", locked.ID)
+		return nil
+	})
 }
 
 func (s *WebhookService) handleRefundFailed(event *paymentprovider.WebhookEvent) error {
@@ -474,10 +524,33 @@ func (s *WebhookService) handleRefundFailed(event *paymentprovider.WebhookEvent)
 	if reason == "" {
 		reason = "razorpay refund failed"
 	}
-	if err := refundRepo.MarkFailed(ref.ID, reason); err != nil {
-		return fmt.Errorf("mark refund failed: %w", err)
-	}
-	return nil
+
+	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+		// Lock + re-read so a concurrent refund.processed cannot interleave.
+		var locked models.Refund
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", ref.ID).
+			First(&locked).Error; err != nil {
+			return fmt.Errorf("lock refund: %w", err)
+		}
+		if locked.Status == models.RefundStatusCompleted {
+			log.Printf("CRITICAL: razorpay reports refund %s FAILED but it just completed locally — manual reconciliation required", refundID)
+			return nil
+		}
+
+		// Restore the refund_pending reservation from the prior states recorded
+		// at request time so the milestone is recoverable (PAY-002 Option a).
+		if err := restoreRefundReservationTx(tx, &locked); err != nil {
+			return err
+		}
+
+		return tx.Model(&models.Refund{}).
+			Where("id = ?", locked.ID).
+			Updates(map[string]interface{}{
+				"status":         models.RefundStatusFailed,
+				"failure_reason": reason,
+			}).Error
+	})
 }
 
 func (s *WebhookService) handleMockEvent(event *paymentprovider.WebhookEvent) error {

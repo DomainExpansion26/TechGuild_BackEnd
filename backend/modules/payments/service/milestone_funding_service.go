@@ -645,9 +645,17 @@ func (s *MilestoneFundingService) MarkPaymentCaptured(
 			return err
 		}
 
-		// Milestone funding_pending → work_in_progress
+		// Milestone funding_pending → work_in_progress. Never move a milestone
+		// that has already been refunded or released: a late/duplicate capture
+		// must not reopen a final state (PAY-002).
 		if err := tx.Model(&models.QuestMilestone{}).
-			Where("id = ?", milestoneUUID).
+			Where("id = ? AND status NOT IN ?", milestoneUUID,
+				[]models.MilestoneStatus{
+					models.MilestoneStatusRefundPending,
+					models.MilestoneStatusRefunded,
+					models.MilestoneStatusReleased,
+					models.MilestoneStatusCancelled,
+				}).
 			Updates(map[string]interface{}{
 				"status":    models.MilestoneStatusWorkInProgress,
 				"funded_at": now,
@@ -801,8 +809,16 @@ func (s *MilestoneFundingService) MarkPaymentFailed(orderID, reason string) erro
 			return err
 		}
 		if liveOther == 0 {
+			// Never knock a refunded/released milestone back to `agreed`: a late
+			// payment.failed must not undo a refund (PAY-002).
 			if err := tx.Model(&models.QuestMilestone{}).
-				Where("id = ?", payment.QuestMilestoneID).
+				Where("id = ? AND status NOT IN ?", payment.QuestMilestoneID,
+					[]models.MilestoneStatus{
+						models.MilestoneStatusRefundPending,
+						models.MilestoneStatusRefunded,
+						models.MilestoneStatusReleased,
+						models.MilestoneStatusCancelled,
+					}).
 				Update("status", models.MilestoneStatusAgreed).Error; err != nil {
 				return err
 			}

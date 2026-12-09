@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"techguild-backend/apperrors"
 	"techguild-backend/integrations/paymentprovider"
 	paymentsdto "techguild-backend/modules/payments/dto"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ()
@@ -119,7 +121,13 @@ func (s *RefundService) RequestRefund(
 
 	// ---- 3. Already refunded? ----
 	if milestone.Status == models.MilestoneStatusRefunded {
-		return s.buildRefundResponseFromMilestone(milestone, questUUID)
+		// Answer idempotently when a matching refund row exists; otherwise the
+		// milestone is terminal and cannot be refunded again.
+		resp, respErr := s.buildRefundResponseFromMilestone(milestone, questUUID)
+		if errors.Is(respErr, apperrors.ErrRefNotFound) {
+			return nil, apperrors.ErrRefInvalidState
+		}
+		return resp, respErr
 	}
 
 	// The remaining state preconditions (refund_pending, allowed statuses, escrow
@@ -209,23 +217,34 @@ func (s *RefundService) RequestRefund(
 	if err != nil {
 		log.Printf("RefundPayment failed for milestone=%s: %v", milestoneUUID, err)
 		// Hand the reservation back so the client can retry.
-		if compErr := postgres.DB.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Model(&models.EscrowTransaction{}).
-				Where("id = ?", escrow.ID).
-				Update("status", models.EscrowStatusHeld).Error; err != nil {
-				return err
-			}
-			return tx.Model(&models.QuestMilestone{}).
-				Where("id = ?", milestoneUUID).
-				Update("status", priorMilestoneStatus).Error
-		}); compErr != nil {
-			log.Printf("CRITICAL: refund reservation release FAILED milestone=%s: %v", milestoneUUID, compErr)
-		}
+		releaseRefundReservation(escrow.ID, milestoneUUID, priorMilestoneStatus)
+		return nil, apperrors.ErrRefProviderFailed
+	}
+
+	// A provider that refuses the refund has returned no money: release the
+	// reservation so the milestone is not left stuck in refund_pending.
+	providerStatus := strings.ToLower(strings.TrimSpace(providerRefund.Status))
+	switch providerStatus {
+	case "failed", "cancelled", "canceled", "rejected":
+		log.Printf("RefundPayment refused by provider for milestone=%s status=%s", milestoneUUID, providerStatus)
+		releaseRefundReservation(escrow.ID, milestoneUUID, priorMilestoneStatus)
 		return nil, apperrors.ErrRefProviderFailed
 	}
 
 	// ---- 8. Finalize ----
 	var refundID uuid.UUID
+
+	// The provider decides whether the refund is final now or only reserved: a
+	// processing/pending result means no money has moved yet, so escrow and
+	// milestone stay in refund_pending until refund.processed arrives.
+	refundFinal := providerStatus == "completed" || providerStatus == "processed" ||
+		providerStatus == "captured" || providerStatus == "paid"
+	refundStatus := models.RefundStatusProcessing
+	if refundFinal {
+		refundStatus = models.RefundStatusCompleted
+	} else {
+		log.Printf("refund for milestone=%s is not final yet (provider status=%q)", milestoneUUID, providerRefund.Status)
+	}
 
 	err = postgres.DB.Transaction(func(tx *gorm.DB) error {
 		now := time.Now()
@@ -243,112 +262,36 @@ func (s *RefundService) RequestRefund(
 		mpID := mp.ID
 		providerRefundID := providerRefund.ProviderRefundID
 		refund := &models.Refund{
-			PaymentID:          mp.PaymentID,
-			MilestonePaymentID: &mpID,
-			QuestID:            questUUID,
-			Provider:           s.provider.Name(),
-			ProviderRefundID:   &providerRefundID,
-			Amount:             refundAmount,
-			Currency:           mp.Currency,
-			Status:             models.RefundStatusCompleted,
-			Reason:             req.Reason,
-			IdempotencyKey:     req.IdempotencyKey,
-			CompletedAt:        &now,
+			PaymentID:            mp.PaymentID,
+			MilestonePaymentID:   &mpID,
+			QuestID:              questUUID,
+			Provider:             s.provider.Name(),
+			ProviderRefundID:     &providerRefundID,
+			Amount:               refundAmount,
+			Currency:             mp.Currency,
+			Status:               refundStatus,
+			Reason:               req.Reason,
+			PriorMilestoneStatus: string(priorMilestoneStatus),
+			PriorEscrowStatus:    string(models.EscrowStatusHeld),
+			IdempotencyKey:       req.IdempotencyKey,
+		}
+		if refundFinal {
+			refund.CompletedAt = &now
 		}
 		if err := tx.Create(refund).Error; err != nil {
 			return fmt.Errorf("create refund: %w", err)
 		}
 		refundID = refund.ID
 
-		// 7b. Escrow: held → refunded
-		if err := tx.Model(&models.EscrowTransaction{}).
-			Where("id = ?", escrow.ID).
-			Updates(map[string]interface{}{
-				"status":      models.EscrowStatusRefunded,
-				"refunded_at": now,
-			}).Error; err != nil {
-			return fmt.Errorf("update escrow: %w", err)
+		if !refundFinal {
+			// Reservation stays: escrow + milestone remain refund_pending until
+			// the provider confirms the refund via refund.processed.
+			return nil
 		}
 
-		// 7c. PlatformFee (freelancer side): pending → reversed (cancelled)
-		if err := tx.Model(&models.PlatformFee{}).
-			Where("milestone_payment_id = ? AND side = ?", mp.ID, models.PlatformFeeSideFreelancer).
-			Updates(map[string]interface{}{
-				"status": models.PlatformFeeReversed,
-			}).Error; err != nil {
-			return fmt.Errorf("reverse freelancer fee: %w", err)
-		}
-
-		// 7d. MilestonePayment: funded → refunded (guarded — never a blind update)
-		mpRes := tx.Model(&models.MilestonePayment{}).
-			Where("id = ? AND status = ?", mp.ID, models.MilestonePaymentFunded).
-			Update("status", models.MilestonePaymentRefunded)
-		if mpRes.Error != nil {
-			return fmt.Errorf("update milestone_payment: %w", mpRes.Error)
-		}
-		if mpRes.RowsAffected == 0 {
-			return apperrors.ErrRefStateRace
-		}
-
-		// 7d-bis. Payment: captured → partially_refunded (the client fee is
-		// retained, so a full refund is not reachable today — computed anyway).
-		// ponytail: per-milestone guard makes one refund per payment enough;
-		// use SumCompletedByPayment if a payment ever funds several refunds.
-		paymentStatus := models.PaymentStatusPartiallyRefunded
-		if refundAmount >= payment.Amount {
-			paymentStatus = models.PaymentStatusRefunded
-		}
-		if err := tx.Model(&models.Payment{}).
-			Where("id = ?", payment.ID).
-			Update("status", paymentStatus).Error; err != nil {
-			return fmt.Errorf("update payment status: %w", err)
-		}
-
-		// 7e. Milestone: → refunded
-		if err := tx.Model(&models.QuestMilestone{}).
-			Where("id = ?", milestoneUUID).
-			Updates(map[string]interface{}{
-				"status": models.MilestoneStatusRefunded,
-			}).Error; err != nil {
-			return fmt.Errorf("update milestone: %w", err)
-		}
-
-		// 7f. Ledger entries
-		msPtr := milestoneUUID
-		paymentPtr := mp.PaymentID
-		questPtr := questUUID
-
-		entries := []LedgerEntry{
-			{
-				PaymentID:        &paymentPtr,
-				QuestID:          &questPtr,
-				QuestMilestoneID: &msPtr,
-				TransactionType:  models.TxTypeEscrowRefund,
-				Amount:           -refundAmount,
-				Currency:         mp.Currency,
-				Provider:         s.provider.Name(),
-				Reference:        providerRefund.ProviderRefundID,
-				IdempotencyKey:   req.IdempotencyKey + ":ledger:escrow_refund",
-			},
-			{
-				PaymentID:        &paymentPtr,
-				QuestID:          &questPtr,
-				QuestMilestoneID: &msPtr,
-				TransactionType:  models.TxTypeRefund,
-				Amount:           -refundAmount,
-				Currency:         mp.Currency,
-				Provider:         s.provider.Name(),
-				Reference:        refund.ID.String(),
-				IdempotencyKey:   req.IdempotencyKey + ":ledger:refund",
-			},
-		}
-		for _, e := range entries {
-			if err := s.ledgerSvc.Append(tx, e); err != nil {
-				return fmt.Errorf("append ledger: %w", err)
-			}
-		}
-
-		return nil
+		// Terminal transitions + ledger live in the shared helper so the
+		// asynchronous refund.processed webhook finalizes identically.
+		return applyRefundFinalizationTx(tx, refund)
 	})
 
 	if err != nil {
@@ -373,24 +316,222 @@ func (s *RefundService) RequestRefund(
 	})
 
 	// ---- 9. Response ----
+	respStatus := string(refundStatus)
+	respEscrowStatus := string(models.EscrowStatusRefundPending)
+	respMilestoneStatus := string(models.MilestoneStatusRefundPending)
+	var completedAt *time.Time
+	message := "Refund accepted. The provider is processing it; this milestone settles once the refund completes."
+	if refundFinal {
+		respStatus = string(models.RefundStatusCompleted)
+		respEscrowStatus = string(models.EscrowStatusRefunded)
+		respMilestoneStatus = string(models.MilestoneStatusRefunded)
+		completedAt = timePtr(time.Now())
+		message = "Refund processed. Milestone amount credited back to your original payment method."
+	}
 	return &paymentsdto.RefundResponse{
 		RefundID:               refundID.String(),
 		EscrowID:               escrow.ID.String(),
 		MilestonePaymentID:     mp.ID.String(),
 		QuestID:                questUUID.String(),
 		MilestoneID:            milestoneUUID.String(),
-		Status:                 string(models.RefundStatusCompleted),
+		Status:                 respStatus,
 		RefundAmount:           utils.PaiseToRupees(refundAmount),
 		RefundAmountMinor:      refundAmount,
 		ClientFeeRetained:      utils.PaiseToRupees(mp.ClientFeeMinor),
 		ClientFeeRetainedMinor: mp.ClientFeeMinor,
 		Currency:               mp.Currency,
-		EscrowStatus:           string(models.EscrowStatusRefunded),
-		MilestoneStatus:        string(models.MilestoneStatusRefunded),
+		EscrowStatus:           respEscrowStatus,
+		MilestoneStatus:        respMilestoneStatus,
 		Reason:                 req.Reason,
-		CompletedAt:            timePtr(time.Now()),
-		Message:                "Refund processed. Milestone amount credited back to your original payment method.",
+		CompletedAt:            completedAt,
+		Message:                message,
 	}, nil
+}
+
+// releaseRefundReservation undoes the refund_pending reservation so a failed or
+// refused refund stays retryable.
+func releaseRefundReservation(escrowID, milestoneID uuid.UUID, priorStatus models.MilestoneStatus) {
+	if err := postgres.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.EscrowTransaction{}).
+			Where("id = ?", escrowID).
+			Update("status", models.EscrowStatusHeld).Error; err != nil {
+			return err
+		}
+		return tx.Model(&models.QuestMilestone{}).
+			Where("id = ?", milestoneID).
+			Update("status", priorStatus).Error
+	}); err != nil {
+		log.Printf("CRITICAL: refund reservation release FAILED milestone=%s: %v", milestoneID, err)
+	}
+}
+
+// restoreRefundReservationTx undoes a refund_pending reservation using the prior
+// states recorded on the refund, so a failed asynchronous refund leaves the
+// milestone where it was and the client can retry (PAY-002 Option a). Only rows
+// still in refund_pending are touched — a finalized reservation is left alone.
+func restoreRefundReservationTx(tx *gorm.DB, refund *models.Refund) error {
+	// Terminal prior states are irreversible; empty prior state means
+	// pre-migration row. Both need admin action — do not silently restore.
+	if refund.PriorMilestoneStatus == "" ||
+		refund.PriorMilestoneStatus == string(models.MilestoneStatusReleased) ||
+		refund.PriorMilestoneStatus == string(models.MilestoneStatusCancelled) ||
+		refund.PriorMilestoneStatus == string(models.MilestoneStatusRefunded) {
+		log.Printf("CRITICAL: refund %s failed with unrerecoverable prior state %q — admin action required",
+			refund.ID, refund.PriorMilestoneStatus)
+		return nil
+	}
+	if refund.MilestonePaymentID == nil {
+		return nil
+	}
+	var mp models.MilestonePayment
+	if err := tx.Where("id = ?", *refund.MilestonePaymentID).First(&mp).Error; err != nil {
+		return fmt.Errorf("load milestone payment: %w", err)
+	}
+	if refund.PriorEscrowStatus != "" {
+		if err := tx.Model(&models.EscrowTransaction{}).
+			Where("quest_milestone_id = ? AND status = ?", mp.QuestMilestoneID, models.EscrowStatusRefundPending).
+			Update("status", refund.PriorEscrowStatus).Error; err != nil {
+			return fmt.Errorf("restore escrow: %w", err)
+		}
+	}
+	if refund.PriorMilestoneStatus != "" {
+		if err := tx.Model(&models.QuestMilestone{}).
+			Where("id = ? AND status = ?", mp.QuestMilestoneID, models.MilestoneStatusRefundPending).
+			Update("status", refund.PriorMilestoneStatus).Error; err != nil {
+			return fmt.Errorf("restore milestone: %w", err)
+		}
+	}
+	return nil
+}
+
+// applyRefundFinalizationTx performs the terminal refund transitions for a
+// refund the provider has confirmed. Shared by the synchronous RequestRefund
+// path and the asynchronous refund.processed webhook so both move escrow,
+// milestone, milestone_payment, fees and the ledger identically. Idempotent:
+// it only acts while the milestone is still refund_pending, and the ledger's
+// unique idempotency keys stop duplicate entries.
+func applyRefundFinalizationTx(tx *gorm.DB, refund *models.Refund) error {
+	now := time.Now()
+	if refund.MilestonePaymentID == nil {
+		return errors.New("refund has no milestone payment reference")
+	}
+
+	var mp models.MilestonePayment
+	if err := tx.Where("id = ?", *refund.MilestonePaymentID).First(&mp).Error; err != nil {
+		return fmt.Errorf("load milestone payment: %w", err)
+	}
+
+	// Lock the milestone and require it to still be awaiting the refund.
+	var milestone models.QuestMilestone
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ?", mp.QuestMilestoneID).
+		First(&milestone).Error; err != nil {
+		return fmt.Errorf("load milestone: %w", err)
+	}
+	if milestone.Status == models.MilestoneStatusRefunded {
+		return nil // already finalized by an earlier delivery
+	}
+	if milestone.Status != models.MilestoneStatusRefundPending {
+		return apperrors.ErrRefStateRace
+	}
+
+	var escrow models.EscrowTransaction
+	if err := tx.
+		Where("quest_milestone_id = ? AND status <> ?", mp.QuestMilestoneID, models.EscrowStatusFailed).
+		First(&escrow).Error; err != nil {
+		return fmt.Errorf("load escrow: %w", err)
+	}
+	var payment models.Payment
+	if err := tx.Where("id = ?", mp.PaymentID).First(&payment).Error; err != nil {
+		return fmt.Errorf("load payment: %w", err)
+	}
+
+	// Escrow: refund_pending → refunded
+	if err := tx.Model(&models.EscrowTransaction{}).
+		Where("id = ? AND status = ?", escrow.ID, models.EscrowStatusRefundPending).
+		Updates(map[string]interface{}{
+			"status":      models.EscrowStatusRefunded,
+			"refunded_at": now,
+		}).Error; err != nil {
+		return fmt.Errorf("update escrow: %w", err)
+	}
+
+	// PlatformFee (freelancer side): pending → reversed
+	if err := tx.Model(&models.PlatformFee{}).
+		Where("milestone_payment_id = ? AND side = ?", mp.ID, models.PlatformFeeSideFreelancer).
+		Update("status", models.PlatformFeeReversed).Error; err != nil {
+		return fmt.Errorf("reverse freelancer fee: %w", err)
+	}
+
+	// MilestonePayment: funded → refunded (guarded — never a blind update)
+	if res := tx.Model(&models.MilestonePayment{}).
+		Where("id = ? AND status = ?", mp.ID, models.MilestonePaymentFunded).
+		Update("status", models.MilestonePaymentRefunded); res.Error != nil {
+		return fmt.Errorf("update milestone_payment: %w", res.Error)
+	}
+
+	// Payment: captured → partially_refunded (a full refund is not reachable
+	// today because the client fee is retained — computed anyway).
+	paymentStatus := models.PaymentStatusPartiallyRefunded
+	if refund.Amount >= payment.Amount {
+		paymentStatus = models.PaymentStatusRefunded
+	}
+	if err := tx.Model(&models.Payment{}).
+		Where("id = ?", payment.ID).
+		Update("status", paymentStatus).Error; err != nil {
+		return fmt.Errorf("update payment status: %w", err)
+	}
+
+	// Milestone: refund_pending → refunded (guarded — a stale finalize must not
+	// move a milestone that has already been released)
+	res := tx.Model(&models.QuestMilestone{}).
+		Where("id = ? AND status = ?", mp.QuestMilestoneID, models.MilestoneStatusRefundPending).
+		Update("status", models.MilestoneStatusRefunded)
+	if res.Error != nil {
+		return fmt.Errorf("update milestone: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return apperrors.ErrRefStateRace
+	}
+
+	providerRef := ""
+	if refund.ProviderRefundID != nil {
+		providerRef = *refund.ProviderRefundID
+	}
+	msPtr := mp.QuestMilestoneID
+	paymentPtr := mp.PaymentID
+	questPtr := refund.QuestID
+	entries := []LedgerEntry{
+		{
+			PaymentID:        &paymentPtr,
+			QuestID:          &questPtr,
+			QuestMilestoneID: &msPtr,
+			TransactionType:  models.TxTypeEscrowRefund,
+			Amount:           -refund.Amount,
+			Currency:         refund.Currency,
+			Provider:         refund.Provider,
+			Reference:        providerRef,
+			IdempotencyKey:   refund.IdempotencyKey + ":ledger:escrow_refund",
+		},
+		{
+			PaymentID:        &paymentPtr,
+			QuestID:          &questPtr,
+			QuestMilestoneID: &msPtr,
+			TransactionType:  models.TxTypeRefund,
+			Amount:           -refund.Amount,
+			Currency:         refund.Currency,
+			Provider:         refund.Provider,
+			Reference:        refund.ID.String(),
+			IdempotencyKey:   refund.IdempotencyKey + ":ledger:refund",
+		},
+	}
+	ledger := NewPaymentLedgerService()
+	for _, e := range entries {
+		if err := ledger.Append(tx, e); err != nil {
+			return fmt.Errorf("append ledger: %w", err)
+		}
+	}
+	return nil
 }
 
 // ============================================================
