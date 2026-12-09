@@ -4,28 +4,21 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"log"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
-var (
-	verificationSecret     []byte
-	verificationSecretOnce sync.Once
-)
-
+// getVerificationSecret reads PASSWORD_RESET_SECRET lazily. SEC-001: no sync.Once cache and
+// no log.Fatalf — a missing or empty secret panics, matching utils.requireEnv,
+// so the process can never sign or verify reset tokens with an empty key.
 func getVerificationSecret() []byte {
-	verificationSecretOnce.Do(func() {
-		v := os.Getenv("JWT_SECRET")
-		if v == "" {
-			log.Fatalf("missing requried env var : JWT_SECRET")
-		}
-		verificationSecret = []byte(v)
-	})
-	return verificationSecret
+	v := os.Getenv("PASSWORD_RESET_SECRET")
+	if v == "" {
+		panic("PASSWORD_RESET_SECRET must be set (missing or empty secret is not allowed)")
+	}
+	return []byte(v)
 }
 
 func GenerateVerificationToken(userID string) (string, error) {
