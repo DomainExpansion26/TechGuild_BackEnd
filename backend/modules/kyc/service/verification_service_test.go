@@ -162,10 +162,13 @@ func (m *mockUserRepo) UpdateUserStatus(userID string, status string) error {
 // ---------------------------------------------------------------------------
 
 func newTestVerificationService(
+	t *testing.T,
 	vr kycrepo.VerificationRecordsRepository,
 	ur authrepo.UserRepository,
 	rdb *redis.Client,
 ) *VerificationService {
+	t.Helper()
+	t.Setenv("HASH_SALT", "unit-test-hash-salt")
 	return &VerificationService{
 		userRepo:                ur,
 		verificationRecordsRepo: vr,
@@ -204,7 +207,7 @@ func TestUploadDocument_RejectsBusinessDocForIndividual(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 	svc.uploadDocumentFn = func(multipart.File, string) (string, error) {
 		cloudinaryCalled = true
 		return "https://cdn.example/should-not-happen.jpg", nil
@@ -259,7 +262,7 @@ func TestSubmitVerification_PublishesMLJobAndMarksQueued(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, rdb)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, rdb)
 
 	if err := svc.SubmitVerification(context.Background(), userID.String(), netip.MustParseAddr("203.0.113.7"), ""); err != nil {
 		t.Fatalf("SubmitVerification returned an error: %v", err)
@@ -348,7 +351,7 @@ func TestSubmitVerification_ValidationFailureDoesNotPublish(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, rdb)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, rdb)
 
 	if err := svc.SubmitVerification(context.Background(), userID.String(), netip.MustParseAddr("203.0.113.7"), ""); err == nil {
 		t.Fatal("SubmitVerification succeeded with missing required documents")
@@ -386,7 +389,7 @@ func TestSubmitVerification_FailsWhenRedisUnavailable(t *testing.T) {
 		updateVerificationRecordFn: func(*models.VerificationRecord) error { return nil },
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 
 	err := svc.SubmitVerification(context.Background(), userID.String(), netip.MustParseAddr("203.0.113.7"), "")
 	if !errors.Is(err, apperrors.ErrMLQueueFailed) {
@@ -406,7 +409,7 @@ func TestAdminBulkApprove(t *testing.T) {
 	adminID := uuid.New()
 
 	t.Run("rejects empty list", func(t *testing.T) {
-		svc := newTestVerificationService(&mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
+		svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
 
 		err := svc.AdminBulkApprove(nil, adminID.String())
 		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
@@ -415,7 +418,7 @@ func TestAdminBulkApprove(t *testing.T) {
 	})
 
 	t.Run("rejects invalid admin UUID", func(t *testing.T) {
-		svc := newTestVerificationService(&mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
+		svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
 
 		err := svc.AdminBulkApprove([]string{uuid.NewString()}, "not-a-uuid")
 		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
@@ -435,7 +438,7 @@ func TestAdminBulkApprove(t *testing.T) {
 				return nil
 			},
 		}
-		svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+		svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 
 		if err := svc.AdminBulkApprove(ids, adminID.String()); err != nil {
 			t.Fatalf("AdminBulkApprove returned an error: %v", err)
@@ -460,7 +463,7 @@ func TestAdminBulkApprove(t *testing.T) {
 				return repoErr
 			},
 		}
-		svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+		svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 
 		err := svc.AdminBulkApprove([]string{uuid.NewString()}, adminID.String())
 		if !errors.Is(err, repoErr) {
@@ -519,7 +522,7 @@ func TestAdminManualAction_ApproveTriggersSideEffects(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, ur, nil)
+	svc := newTestVerificationService(t, vr, ur, nil)
 
 	if err := svc.AdminManualAction(record.ID.String(), "APPROVE", adminID.String(), ""); err != nil {
 		t.Fatalf("AdminManualAction returned an error: %v", err)
@@ -569,7 +572,7 @@ func TestAdminManualAction_ApproveBusinessRegistersPAN(t *testing.T) {
 		updateUserStatusFn: func(string, string) error { return nil },
 	}
 
-	svc := newTestVerificationService(vr, ur, nil)
+	svc := newTestVerificationService(t, vr, ur, nil)
 	if err := svc.AdminManualAction(record.ID.String(), "approve", adminID.String(), ""); err != nil {
 		t.Fatalf("AdminManualAction returned an error: %v", err)
 	}
@@ -600,7 +603,7 @@ func TestAdminManualAction_Reject(t *testing.T) {
 		vr := &mockVerificationRecordsRepo{
 			getVerificationByIDFn: func(string) (*models.VerificationRecord, error) { return record, nil },
 		}
-		svc := newTestVerificationService(vr, ur, nil)
+		svc := newTestVerificationService(t, vr, ur, nil)
 
 		err := svc.AdminManualAction(record.ID.String(), "reject", adminID.String(), "")
 		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
@@ -617,7 +620,7 @@ func TestAdminManualAction_Reject(t *testing.T) {
 				return nil
 			},
 		}
-		svc := newTestVerificationService(vr, ur, nil)
+		svc := newTestVerificationService(t, vr, ur, nil)
 
 		if err := svc.AdminManualAction(record.ID.String(), "REJECT", adminID.String(), "blurry document"); err != nil {
 			t.Fatalf("AdminManualAction returned an error: %v", err)
@@ -635,7 +638,7 @@ func TestAdminManualAction_RejectsInvalidInput(t *testing.T) {
 	record := &models.VerificationRecord{ID: uuid.New(), UserID: uuid.New()}
 
 	t.Run("invalid admin UUID", func(t *testing.T) {
-		svc := newTestVerificationService(&mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
+		svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
 		err := svc.AdminManualAction(record.ID.String(), "approve", "nope", "")
 		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
 			t.Fatalf("error = %v, want apperrors.ErrInvalidAdminAction", err)
@@ -643,7 +646,7 @@ func TestAdminManualAction_RejectsInvalidInput(t *testing.T) {
 	})
 
 	t.Run("unsupported action", func(t *testing.T) {
-		svc := newTestVerificationService(&mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
+		svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
 		err := svc.AdminManualAction(record.ID.String(), "escalate", uuid.NewString(), "")
 		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
 			t.Fatalf("error = %v, want apperrors.ErrInvalidAdminAction", err)
@@ -671,7 +674,7 @@ func TestAdminManualAction_PropagatesMarkErrorAndSkipsSideEffects(t *testing.T) 
 		updateUserStatusFn: func(string, string) error { sideEffectsCalled = true; return nil },
 	}
 
-	svc := newTestVerificationService(vr, ur, nil)
+	svc := newTestVerificationService(t, vr, ur, nil)
 	err := svc.AdminManualAction(record.ID.String(), "approve", adminID.String(), "")
 	if !errors.Is(err, repoErr) {
 		t.Fatalf("error = %v, want %v", err, repoErr)
@@ -732,7 +735,7 @@ func TestProcessStalePendingEscalations_EscalatesAfter24Hours(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 	svc.ProcessStalePendingEscalations()
 
 	if len(minAges) != 2 || minAges[0] != kycAutoEscalateWindowHours || minAges[1] != kycStalePendingWindowHours {
@@ -805,7 +808,7 @@ func TestProcessStalePendingEscalations_Preserves48HourEscalation(t *testing.T) 
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 	svc.ProcessStalePendingEscalations()
 
 	if len(minAges) == 0 || minAges[0] != kycAutoEscalateWindowHours {
@@ -867,7 +870,7 @@ func TestProcessStalePendingEscalations_StopsWhenFullBatchFails(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 	svc.ProcessStalePendingEscalations() // must terminate, not hot-loop on un-escalatable rows
 
 	if queueCalls != 2 {
@@ -892,7 +895,7 @@ func TestProcessStalePendingEscalations_NoopWhenQueuesEmpty(t *testing.T) {
 		},
 	}
 
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 	svc.ProcessStalePendingEscalations() // must not panic or call any mutation method
 
 	if queueCalls != 2 {
@@ -925,7 +928,7 @@ func TestSubmitRequiresAadhaar(t *testing.T) {
 			return docs, nil
 		},
 	}
-	svc := newTestVerificationService(vr, &mockUserRepo{}, nil)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 
 	err := svc.SubmitVerification(context.Background(), userID.String(), netip.MustParseAddr("203.0.113.7"), "")
 	if err == nil {
@@ -964,7 +967,7 @@ func TestSubmitAcceptsAadhaarPlusPan(t *testing.T) {
 			return nil
 		},
 	}
-	svc := newTestVerificationService(vr, &mockUserRepo{}, rdb)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, rdb)
 
 	if err := svc.SubmitVerification(context.Background(), userID.String(), netip.MustParseAddr("203.0.113.7"), ""); err != nil {
 		t.Fatalf("SubmitVerification with aadhaar+pan returned an error: %v", err)
@@ -1001,7 +1004,7 @@ func TestSubmitLegacyGovtIDLogsWarning(t *testing.T) {
 			return nil
 		},
 	}
-	svc := newTestVerificationService(vr, &mockUserRepo{}, rdb)
+	svc := newTestVerificationService(t, vr, &mockUserRepo{}, rdb)
 
 	if err := svc.SubmitVerification(context.Background(), userID.String(), netip.MustParseAddr("203.0.113.7"), ""); err != nil {
 		t.Fatalf("SubmitVerification with legacy govt_id returned an error: %v", err)
@@ -1085,7 +1088,7 @@ func setupRateLimitedSubmit(
 	if err != nil {
 		t.Fatalf("build IP resolver: %v", err)
 	}
-	svc := newTestVerificationService(&mockVerificationRecordsRepo{}, &mockUserRepo{}, rdb)
+	svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, rdb)
 	if err := svc.SetRateLimiter(kycrepo.NewAttemptsRepository(), resolver, "00112233445566778899aabbccddeeff"); err != nil {
 		t.Fatalf("SetRateLimiter: %v", err)
 	}

@@ -2,34 +2,21 @@ package utils
 
 import (
 	"errors"
-	"log"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/joho/godotenv"
 )
 
-var (
-	accessSecret  = loadSecret("JWT_ACCESS_SECRET")
-	refreshSecret = loadSecret("JWT_REFRESH_SECRET")
-)
+// SEC-001: secrets are read lazily through requireEnv so they resolve after
+// config.LoadConfig has exported .env into the process environment. There is
+// deliberately NO fallback: a missing or empty secret panics instead of signing
+// tokens with a well-known constant.
+func accessTokenSecret() []byte {
+	return []byte(requireEnv("JWT_ACCESS_SECRET"))
+}
 
-func loadSecret(envKey string) []byte {
-	v := os.Getenv(envKey)
-	if v == "" {
-		_ = godotenv.Load("../../../.env", "../../.env", "../.env", ".env")
-		v = os.Getenv(envKey)
-	}
-	if v == "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production") ||
-			strings.EqualFold(strings.TrimSpace(os.Getenv("GIN_MODE")), "release") {
-			log.Fatalf("%s must be set in production", envKey)
-		}
-		return []byte("temporary-default-secret-for-test-environments")
-	}
-	return []byte(v)
+func refreshTokenSecret() []byte {
+	return []byte(requireEnv("JWT_REFRESH_SECRET"))
 }
 
 const AccessTokenTTL = 15 * time.Minute
@@ -42,7 +29,7 @@ func GenerateRefreshToken(userID string) (string, error) {
 		"type":    "refresh",
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(refreshSecret))
+	return token.SignedString(refreshTokenSecret())
 }
 
 func GenerateAccessToken(userID string, sessionID string) (string, error) {
@@ -55,12 +42,12 @@ func GenerateAccessToken(userID string, sessionID string) (string, error) {
 		"type":       "access",
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(accessSecret))
+	return token.SignedString(accessTokenSecret())
 }
 
 // FIX: exported so middleware can reuse the SAME secret instead of hardcoding its own copy.
 func GetAccessSecret() []byte {
-	return accessSecret
+	return accessTokenSecret()
 }
 
 func ValidateRefreshToken(tokenStr string) (jwt.MapClaims, error) {
@@ -69,7 +56,7 @@ func ValidateRefreshToken(tokenStr string) (jwt.MapClaims, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, errors.New("unexpected signing method")
 		}
-		return refreshSecret, nil
+		return refreshTokenSecret(), nil
 	})
 
 	if err != nil || !token.Valid {

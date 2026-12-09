@@ -96,6 +96,8 @@ func seedUserWithStatus(t *testing.T, db *gorm.DB, status models.UserStatus) *mo
 func mintAccessToken(t *testing.T, userID string) string {
 	t.Helper()
 
+	t.Setenv("JWT_ACCESS_SECRET", "unit-test-jwt-secret-0123456789abcdef0123456789abcdef")
+
 	token, err := utils.GenerateAccessToken(userID, "session-"+userID)
 	if err != nil {
 		t.Fatalf("mint access token: %v", err)
