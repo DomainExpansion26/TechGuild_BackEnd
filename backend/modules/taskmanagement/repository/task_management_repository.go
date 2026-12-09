@@ -371,18 +371,22 @@ func (r *taskManagementRepository) GetQuestByID(questID uuid.UUID) (*models.Ques
 	return &quest, nil
 }
 
-// VerifyQuestFullySettled fails unless every milestone of the quest is released AND
-// its money has actually moved (MilestonePayment released + EscrowTransaction released).
-// COALESCE makes a missing payment/escrow row count as unsettled instead of NULL-comparing
-// to false. Kept as one query here so the TMD service needs no money-repository wiring.
+// VerifyQuestFullySettled fails unless every RELEASED milestone of the quest has
+// its money actually moved (MilestonePayment released + EscrowTransaction
+// released). Refunded/cancelled milestones are terminal and must not block the
+// others (PAY-004). The joins keep only the LIVE attempt (status <> failed) so a
+// stale failed funding retry no longer counts as unsettled. COALESCE makes a
+// missing payment/escrow row count as unsettled instead of NULL-comparing to
+// false. Kept as one query here so the TMD service needs no money-repository
+// wiring.
 func (r *taskManagementRepository) VerifyQuestFullySettled(questID uuid.UUID) error {
 	var unsettled int64
 	err := r.db.Model(&models.QuestMilestone{}).
-		Joins("LEFT JOIN milestone_payments mp ON mp.quest_milestone_id = quest_milestones.id").
-		Joins("LEFT JOIN escrow_transactions e ON e.quest_milestone_id = quest_milestones.id").
+		Joins("LEFT JOIN milestone_payments mp ON mp.quest_milestone_id = quest_milestones.id AND mp.status <> ?", models.MilestonePaymentFailed).
+		Joins("LEFT JOIN escrow_transactions e ON e.quest_milestone_id = quest_milestones.id AND e.status <> ?", models.EscrowStatusFailed).
 		Where("quest_milestones.quest_id = ?", questID).
-		Where("quest_milestones.status <> ? OR COALESCE(mp.status, '') <> ? OR COALESCE(e.status, '') <> ?",
-			models.MilestoneStatusReleased,
+		Where("quest_milestones.status = ?", models.MilestoneStatusReleased).
+		Where("COALESCE(mp.status, '') <> ? OR COALESCE(e.status, '') <> ?",
 			models.MilestonePaymentReleased,
 			models.EscrowStatusReleased,
 		).

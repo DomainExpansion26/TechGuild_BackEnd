@@ -551,14 +551,22 @@ func (s *taskManagementService) ApproveQuest(clientIDStr, questIDStr string, req
 		return nil, errors.New("cannot approve a quest with zero milestones")
 	}
 
+	// Every milestone must be in a terminal state (released, refunded or
+	// cancelled). A refunded milestone must NOT block the released earnings of
+	// the others — the unlock below is computed per released milestone (PAY-004).
 	for _, m := range quest.Milestones {
-		if m.Status != models.MilestoneStatusReleased {
+		switch m.Status {
+		case models.MilestoneStatusReleased,
+			models.MilestoneStatusRefunded,
+			models.MilestoneStatusCancelled:
+		default:
 			return nil, apperrors.ErrTMDAllMilestonesNotDone
 		}
 	}
 
-	// Status alone is not proof of payment: require the money to have actually moved
-	// (MilestonePayment released + EscrowTransaction released) for every milestone.
+	// Status alone is not proof of payment: require the money to have actually
+	// moved (MilestonePayment released + EscrowTransaction released) for every
+	// released milestone. Refunded/cancelled milestones are ignored here.
 	if err := s.repo.VerifyQuestFullySettled(quest.ID); err != nil {
 		return nil, apperrors.ErrTMDAllMilestonesNotDone
 	}
