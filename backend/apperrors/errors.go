@@ -6,6 +6,7 @@ import (
 )
 
 var (
+	ErrAccountTypeAlreadySet      = errors.New("account type already set")
 	ErrAccountTypeNotSet          = errors.New("account type not set")
 	ErrActiveAccountRequired      = errors.New("active account required")
 	ErrAlreadyApplied             = errors.New("you have already applied to this quest")
@@ -135,6 +136,8 @@ var (
 	ErrQMSTitleRequired            = errors.New("milestone title is required")
 	ErrQMSUnauthorized             = errors.New("not authorized for this action")
 	ErrQuestAlreadyFinished        = errors.New("quest is already completed or cancelled")
+	ErrQuestCancelEscrowStranded   = errors.New("quest cannot be cancelled while captured escrow remains unrefunded; retry once the refunds settle")
+	ErrQuestCancelFundingRace      = errors.New("milestone funding changed state during cancellation; retry")
 	ErrQuestLegacyEscrow           = errors.New("quest uses legacy quest-level escrow; cancellation requires manual reconciliation")
 	ErrQuestNotDraft               = errors.New("only draft quests can be published")
 	ErrQuestNotEditable            = errors.New("only draft quests can be edited")

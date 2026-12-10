@@ -592,7 +592,7 @@ func (s *taskManagementService) ApproveQuest(clientIDStr, questIDStr string, req
 			return apperrors.ErrTMDQuestAlreadyCompleted
 		}
 
-		if err := repo.CreateQuestReview(&models.QuestReview{
+		if err := repo.UpsertQuestReview(&models.QuestReview{
 			QuestID:  quest.ID,
 			ClientID: clientUUID,
 			Rating:   req.Rating,
@@ -1223,6 +1223,14 @@ func (s *taskManagementService) validateTaskAssignee(quest *models.Quest, assign
 // freelancer (team lead) unconditionally, and an active party member only on
 // milestones assigned to them.
 func (s *taskManagementService) authorizeTaskWrite(quest *models.Quest, milestone *models.QuestMilestone, userID uuid.UUID) error {
+	// TMD-101: a completed/cancelled quest is terminal — its tasks must never be
+	// created or edited, regardless of the caller's role. Both the create
+	// (CreateMilestoneTask) and update (UpdateTaskStatus) paths call this, and
+	// the caller already loaded the quest, so no extra query is needed.
+	if quest.Status == models.QuestStatusCompleted || quest.Status == models.QuestStatusCancelled {
+		return apperrors.ErrQuestAlreadyFinished
+	}
+
 	if quest.ClientID == userID {
 		return nil
 	}

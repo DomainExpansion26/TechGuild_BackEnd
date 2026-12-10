@@ -2,6 +2,8 @@ package razorpay
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +111,20 @@ func (a *Adapter) DetachPaymentMethod(providerMethodID string) error {
 	return nil
 }
 
+// razorpayReceipt builds a receipt that is unique per order and fits Razorpay's
+// 40-character cap (PAY-103: the old "ms_<36-char-uuid>_<10-digit-ts>" was 50).
+// The idempotency key is unique per order and stable across retries, so hashing
+// it keeps the receipt deterministic and collision-safe (144 bits); an empty key
+// falls back to the milestone id plus the nanosecond clock.
+func razorpayReceipt(milestoneID, idempotencyKey string) string {
+	seed := idempotencyKey
+	if seed == "" {
+		seed = fmt.Sprintf("%s:%d", milestoneID, time.Now().UnixNano())
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return "ms_" + hex.EncodeToString(sum[:])[:36]
+}
+
 // ============================================================
 // Milestone funding (money IN) — Order create
 // ============================================================
@@ -126,7 +142,7 @@ func (a *Adapter) CreatePayment(req paymentprovider.CreatePaymentRequest) (*paym
 		req.Currency = "INR"
 	}
 
-	receipt := fmt.Sprintf("ms_%s_%d", req.QuestMilestoneID, time.Now().Unix())
+	receipt := razorpayReceipt(req.QuestMilestoneID, req.IdempotencyKey)
 
 	data := map[string]interface{}{
 		"amount":   req.Amount, // paise

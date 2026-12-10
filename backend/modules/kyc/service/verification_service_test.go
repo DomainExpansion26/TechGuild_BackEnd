@@ -208,9 +208,9 @@ func TestUploadDocument_RejectsBusinessDocForIndividual(t *testing.T) {
 	}
 
 	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
-	svc.uploadDocumentFn = func(multipart.File, string) (string, error) {
+	svc.uploadDocumentFn = func(multipart.File, string) (string, string, error) {
 		cloudinaryCalled = true
-		return "https://cdn.example/should-not-happen.jpg", nil
+		return "https://cdn.example/should-not-happen.jpg", "", nil
 	}
 
 	_, err := svc.UploadDocument(userID.String(), models.DocTypeIncCert, nil, "incorporation.pdf")

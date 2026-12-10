@@ -90,8 +90,11 @@ func (c *OAuthController) storeExchangeCode(ctx context.Context, code string, da
 	data.CreatedAt = time.Now()
 	if postgres.RedisDB != nil {
 		if bytes, err := json.Marshal(data); err == nil {
-			_ = postgres.RedisDB.Set(ctx, "oauth_exchange:"+code, string(bytes), 60*time.Second).Err()
-			return
+			// AUTH-103: only a successful Redis write short-circuits; a failed
+			// Set falls through to the in-memory cache so the code is not lost.
+			if err := postgres.RedisDB.Set(ctx, "oauth_exchange:"+code, string(bytes), 60*time.Second).Err(); err == nil {
+				return
+			}
 		}
 	}
 	c.cache.Store(code, data)
@@ -110,7 +113,8 @@ func (c *OAuthController) consumeExchangeCode(ctx context.Context, code string) 
 				return &data, true
 			}
 		}
-		return nil, false
+		// AUTH-103: a Redis miss/error falls through to the in-memory fallback
+		// populated by storeExchangeCode when Redis was unavailable.
 	}
 
 	if val, ok := c.cache.LoadAndDelete(code); ok {

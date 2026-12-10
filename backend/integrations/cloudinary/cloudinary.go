@@ -137,12 +137,14 @@ func UploadJSONToCloudinary(data []byte, filename string) (string, error) {
 }
 
 // UploadVerificationDocument uploads verification documents
-// (Aadhaar, PAN, GST, Selfie, etc.) to Cloudinary.
-func UploadVerificationDocument(file multipart.File, filename string) (string, error) {
+// (Aadhaar, PAN, GST, Selfie, etc.) to Cloudinary. It returns the secure URL
+// and the Cloudinary public id, which is needed to delete or replace the asset
+// on re-upload.
+func UploadVerificationDocument(file multipart.File, filename string) (string, string, error) {
 
 	cld, err := getCloudinaryClient()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	ctx := context.Background()
@@ -153,10 +155,10 @@ func UploadVerificationDocument(file multipart.File, filename string) (string, e
 	})
 
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
-	return resp.SecureURL, nil
+	return resp.SecureURL, resp.PublicID, nil
 }
 
 // UploadDeliverableToCloudinary uploads a solo-freelancer deliverable (xlsx,

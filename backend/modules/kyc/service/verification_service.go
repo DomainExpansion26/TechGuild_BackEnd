@@ -33,6 +33,11 @@ import (
 // Custom Errors for Verification
 var ()
 
+// cloudinaryDeleteFunc is an indirection over cloudinary.DeleteFromCloudinary so
+// tests can assert the destroy resource type without calling the real API (same
+// pattern as modules/kyc/jobs/kyc_document_cleanup.go).
+var cloudinaryDeleteFunc = cloudinary.DeleteFromCloudinary
+
 // KYC AI/ML pipeline job queue (Redis Stream). The worker (Phase D) consumes
 // this stream, calls the ML vendor, and writes results back to the record.
 const (
@@ -85,7 +90,8 @@ type VerificationService struct {
 	kycPolicy *config.KYCPolicy
 
 	// uploadDocumentFn is a seam for tests; production uses Cloudinary.
-	uploadDocumentFn func(file multipart.File, filename string) (string, error)
+	// It returns the secure URL and the Cloudinary public id of the upload.
+	uploadDocumentFn func(file multipart.File, filename string) (url, publicID string, err error)
 
 	// Phase 4 rate limiting. All three are wired together by SetRateLimiter;
 	// when attemptsRepo/ipResolver are nil the service falls back to the
@@ -321,7 +327,19 @@ func (s *VerificationService) UploadDocument(userID string, docType string, file
 	existingDocs, _ := s.verificationRecordsRepo.GetDocuments(record.ID.String())
 	for _, d := range existingDocs {
 		if d.DocumentType == docType {
-			_ = cloudinary.DeleteFromCloudinary(d.PublicID, "auto")
+			// Prefer the stored public_id; fall back to parsing the URL for
+			// older rows that predate public_id being stored (same fallback as
+			// the KYC document cleanup job).
+			publicID := d.PublicID
+			if publicID == "" {
+				publicID = cloudinary.ExtractCloudinaryPublicID(d.FileURL)
+			}
+			if publicID != "" {
+				// Verification documents are uploaded with the default
+				// "image" resource type, so destroy must use "image" too
+				// ("auto" is not a valid destroy type and was a no-op).
+				_ = cloudinaryDeleteFunc(publicID, "image")
+			}
 			_ = s.verificationRecordsRepo.DeleteDocumentByType(record.ID.String(), docType)
 			break
 		}
@@ -335,7 +353,7 @@ func (s *VerificationService) UploadDocument(userID string, docType string, file
 	if upload == nil {
 		upload = cloudinary.UploadVerificationDocument
 	}
-	fileURL, err := upload(file, finalFilename)
+	fileURL, publicID, err := upload(file, finalFilename)
 	if err != nil {
 		if strings.Contains(err.Error(), "invalid file type") {
 			return nil, err // Return validation error
@@ -348,6 +366,7 @@ func (s *VerificationService) UploadDocument(userID string, docType string, file
 		VerificationRecordID: record.ID,
 		DocumentType:         docType,
 		FileURL:              fileURL,
+		PublicID:             publicID,
 	}
 
 	if err := s.verificationRecordsRepo.CreateDocument(doc); err != nil {
@@ -598,6 +617,21 @@ func applySubmitTransition(record *models.VerificationRecord, now time.Time) {
 	record.SubmittedAt = &now
 	record.RejectionReason = "" // Clear previous rejection reason
 
+	// KYC-102: shed the previous attempt's terminal routing/escalation markers.
+	// The ML worker and the Go router both refuse to touch a record while
+	// system_escalated_at is set, so a resubmitted escalated record would be
+	// skipped forever unless it is cleared here. The other markers gate the
+	// auto-eligible queue, so they are reset too; the new ML run recalculates
+	// them from scratch.
+	record.SystemEscalatedAt = nil
+	record.AdminReviewRequestedAt = nil
+	record.AdminReviewRequestedBy = nil
+	record.BulkReviewRequestedAt = nil
+	record.AutoApprovedAt = nil
+	record.AutoRejectedAt = nil
+	record.BulkApprovedAt = nil
+	record.RejectedAt = nil
+
 	// ---- Phase C: queue the record for AI/ML processing ----
 	// Priority defaults to manual_review (human fallback) until the AI run
 	// upgrades it to auto_eligible or auto_reject based on confidence scores.
@@ -605,6 +639,14 @@ func applySubmitTransition(record *models.VerificationRecord, now time.Time) {
 	record.ReviewPriority = models.ReviewPriorityManual
 	record.MLSubmittedAt = &now
 	record.MLJobID = "kyc-job-" + uuid.NewString()
+
+	// KYC-104: persist the "dispatch pending" state in the SAME transaction as
+	// the submit transition. ml_enqueued_at is stamped only after a successful
+	// Redis XADD (queueMLJob), so if this transaction commits and the publish
+	// never happens, the record is still visibly awaiting dispatch and the ML
+	// queue recovery cron re-enqueues it. Clearing it here also discards the
+	// previous attempt's marker on a resubmission.
+	record.MLEnqueuedAt = nil
 
 	// ---- Phase 3 routing contract (Save writes EVERY field, so
 	// RoutingState must be set explicitly here) ----
@@ -652,8 +694,75 @@ func (s *VerificationService) queueMLJob(record *models.VerificationRecord, docs
 		log.Printf("Failed to publish KYC job %s to stream %s (verification_id=%s): %v", job.JobID, kycJobStream, job.VerificationID, err)
 		return apperrors.ErrMLQueueFailed
 	}
+	// KYC-104: the stream entry now exists, so stamp the dispatch marker. A
+	// failure here is not fatal — the job is already published; the worst case
+	// is the recovery cron re-enqueuing a duplicate, which the worker dedups
+	// (save_results is a no-op once the record is ml_completed).
+	if err := s.markMLEnqueued(record); err != nil {
+		log.Printf("KYC job %s published but ml_enqueued_at stamp failed (verification_id=%s): %v", job.JobID, job.VerificationID, err)
+	}
 	log.Printf("KYC job %s queued (verification_id=%s, user_id=%s)", job.JobID, job.VerificationID, job.UserID)
 	return nil
+}
+
+// markMLEnqueued stamps ml_enqueued_at for the exact job that was just
+// published. The UPDATE only matches while the row is still awaiting dispatch
+// and still carries the same job id, so a concurrent resubmission that minted a
+// new MLJobID is never marked by a stale publish (KYC-104: re-enqueue is
+// idempotent).
+func (s *VerificationService) markMLEnqueued(record *models.VerificationRecord) error {
+	if postgres.DB == nil {
+		return nil
+	}
+	return postgres.DB.Model(&models.VerificationRecord{}).
+		Where("id = ? AND ml_job_id = ? AND ml_enqueued_at IS NULL", record.ID, record.MLJobID).
+		Update("ml_enqueued_at", time.Now()).Error
+}
+
+// RequeueStrandedMLJobs re-enqueues records whose submit committed (pending +
+// queued) but which never got a confirmed stream entry — e.g. Redis was down
+// when the publish was attempted. It is the recovery half of the outbox-lite
+// queue state: ml_enqueued_at IS NULL identifies a record still awaiting
+// dispatch, and a successful publish stamps it, so a record is enqueued at most
+// once per submit.
+//
+// minAge keeps the cron from racing an in-flight submit (the normal path stamps
+// the marker within milliseconds of commit). Runs before the 24h stale-ML
+// escalator, so a retried record is processed normally instead of being sent to
+// manual review. Called by kycjobs.StartMLQueueRecovery.
+func (s *VerificationService) RequeueStrandedMLJobs(batchSize int, minAge time.Duration) (int, error) {
+	if batchSize <= 0 {
+		batchSize = 200
+	}
+	if postgres.DB == nil {
+		return 0, nil
+	}
+
+	var recs []models.VerificationRecord
+	if err := postgres.DB.
+		Where("status = ? AND ml_status = ? AND ml_enqueued_at IS NULL",
+			models.VerificationPending, models.MLStatusQueued).
+		Where("COALESCE(submitted_at, created_at) <= ?", time.Now().Add(-minAge)).
+		Order("COALESCE(submitted_at, created_at) ASC").
+		Limit(batchSize).
+		Find(&recs).Error; err != nil {
+		return 0, err
+	}
+
+	requeued := 0
+	for i := range recs {
+		docs, err := s.verificationRecordsRepo.GetDocuments(recs[i].ID.String())
+		if err != nil {
+			log.Printf("[KYC ML Recovery] document load failed for %s: %v (retrying next run)", recs[i].ID, err)
+			continue
+		}
+		if err := s.queueMLJob(&recs[i], docs); err != nil {
+			log.Printf("[KYC ML Recovery] re-enqueue failed for %s: %v (retrying next run)", recs[i].ID, err)
+			continue
+		}
+		requeued++
+	}
+	return requeued, nil
 }
 
 // =====================================================
@@ -912,11 +1021,23 @@ func (s *VerificationService) approveVerificationSideEffectsTx(tx *gorm.DB, reco
 		}
 	}
 
-	// 2. Award KYC bonus points (points_only: no rank side effects here).
-	if err := tx.Model(&models.User{}).
-		Where("id = ?", record.UserID).
-		UpdateColumn("points", gorm.Expr("points + ?", kycApprovalBonusPoints)).Error; err != nil {
-		return fmt.Errorf("award kyc bonus points: %w", err)
+	// 2. Award the one-time KYC bonus. Claiming bonus_awarded_at with a
+	// conditional UPDATE is the idempotency guard: only the call that flips it
+	// from NULL awards the points, so a duplicate/replayed approve can never
+	// double-award (KYC-101). Same transaction as the status flip on every
+	// transactional path.
+	claim := tx.Model(&models.VerificationRecord{}).
+		Where("id = ? AND bonus_awarded_at IS NULL", record.ID).
+		Update("bonus_awarded_at", time.Now())
+	if claim.Error != nil {
+		return fmt.Errorf("claim kyc bonus: %w", claim.Error)
+	}
+	if claim.RowsAffected == 1 {
+		if err := tx.Model(&models.User{}).
+			Where("id = ?", record.UserID).
+			UpdateColumn("points", gorm.Expr("points + ?", kycApprovalBonusPoints)).Error; err != nil {
+			return fmt.Errorf("award kyc bonus points: %w", err)
+		}
 	}
 
 	// 3. Activate the account. Scoped to non-terminal-competition states is

@@ -30,6 +30,10 @@ func NewTwoFactorRepository() TwoFactorRepository {
 	return &twoFactorRepository{db: postgres.DB}
 }
 
+func NewTwoFactorRepositoryTx(tx *gorm.DB) TwoFactorRepository {
+	return &twoFactorRepository{db: tx}
+}
+
 func (r *twoFactorRepository) GetByUserID(userID uuid.UUID) (*models.UserTwoFactorAuthentication, error) {
 	var record models.UserTwoFactorAuthentication
 	err := r.db.Where("user_id = ?", userID).First(&record).Error
