@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"techguild-backend/apperrors"
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 )
@@ -70,12 +71,13 @@ func (r *verificationRecordsRepository) CreateVerification(record *models.Verifi
 	return postgres.DB.Create(record).Error
 }
 
-// GetActiveVerificationByUser fetches the latest record that is NOT approved
+// GetActiveVerificationByUser fetches the user's latest record. An approved
+// record is terminal and is returned too, so callers never start a fresh draft
+// for an already-verified user (KYC-101).
 func (r *verificationRecordsRepository) GetActiveVerificationByUser(userID string) (*models.VerificationRecord, error) {
 	var record models.VerificationRecord
-	// Order by created_at DESC to get the latest draft/pending/rejected
 	err := postgres.DB.
-		Where("user_id = ? AND status IN ?", userID, []string{"draft", "pending", "rejected"}).
+		Where("user_id = ?", userID).
 		Order("created_at DESC").
 		First(&record).Error
 	if err != nil {
@@ -178,12 +180,21 @@ func (r *verificationRecordsRepository) GetVerificationQueue() ([]models.Verific
 }
 
 func (r *verificationRecordsRepository) ApproveVerification(id string) error {
-	return postgres.DB.Model(&models.VerificationRecord{}).
-		Where("id = ?", id).
+	res := postgres.DB.Model(&models.VerificationRecord{}).
+		Where("id = ? AND status = ?", id, models.VerificationPending).
 		Updates(map[string]interface{}{
 			"status":      models.VerificationApproved,
 			"verified_at": time.Now(),
-		}).Error
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	// KYC-101: only a pending record may transition; anything else (already
+	// approved, draft, rejected) is a rejected duplicate action.
+	if res.RowsAffected == 0 {
+		return apperrors.ErrInvalidState
+	}
+	return nil
 }
 
 func (r *verificationRecordsRepository) RejectVerification(id string, reason string) error {
@@ -333,9 +344,21 @@ func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, ad
 			return fmt.Errorf("some verification records not found: requested %d, found %d", len(ids), len(records))
 		}
 
-		foundIDs := make([]uuid.UUID, 0, len(records))
-		bulkItems := make([]models.BulkReviewItem, 0, len(records))
+		// KYC-101: only pending records may transition. Already-decided records
+		// are a no-op so a duplicate bulk approve cannot re-run side effects.
+		pending := make([]models.VerificationRecord, 0, len(records))
 		for _, rec := range records {
+			if rec.Status == models.VerificationPending {
+				pending = append(pending, rec)
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+
+		foundIDs := make([]uuid.UUID, 0, len(pending))
+		bulkItems := make([]models.BulkReviewItem, 0, len(pending))
+		for _, rec := range pending {
 			foundIDs = append(foundIDs, rec.ID)
 			bulkItems = append(bulkItems, models.BulkReviewItem{
 				VerificationID: rec.ID,
@@ -347,9 +370,10 @@ func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, ad
 			})
 		}
 
-		// State update: approved + marked as coming from the bulk flow.
+		// State update: approved + marked as coming from the bulk flow. The
+		// status predicate makes a concurrent duplicate a no-op.
 		if err := tx.Model(&models.VerificationRecord{}).
-			Where("id IN ?", foundIDs).
+			Where("id IN ? AND status = ?", foundIDs, models.VerificationPending).
 			Updates(map[string]interface{}{
 				"status":           models.VerificationApproved,
 				"verified_at":      now,
@@ -369,7 +393,7 @@ func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, ad
 		}
 
 		// Per-record accountability trail.
-		for _, rec := range records {
+		for _, rec := range pending {
 			// Approve side effects (dedup hash, bonus points, activation) on the
 			// same transaction: if any of them fails the whole batch rolls back,
 			// so a record can never end up approved without its uniqueness claim.
@@ -443,13 +467,14 @@ func (r *verificationRecordsRepository) MarkManualAction(verificationID string, 
 
 	return postgres.DB.Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&models.VerificationRecord{}).
-			Where("id = ?", vid).
+			Where("id = ? AND status = ?", vid, models.VerificationPending).
 			Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
-			return fmt.Errorf("verification record %s not found", vid)
+			// KYC-101: not found, or already decided (duplicate action).
+			return fmt.Errorf("verification record %s is not pending", vid)
 		}
 
 		userID, err := fetchRecordUserID(tx, vid)

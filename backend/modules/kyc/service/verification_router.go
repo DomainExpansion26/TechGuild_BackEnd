@@ -79,6 +79,15 @@ type routingDecision struct {
 	PolicyVersion string
 }
 
+// RouteOutcome is the per-record result of one RouteMLCompleted batch. Err is
+// non-nil when that record's routing write failed; the write was rolled back to
+// its savepoint and the rest of the batch still commits (partial success).
+type RouteOutcome struct {
+	ID    uuid.UUID
+	State string // "approved" | "rejected" | "manual" (empty when Err != nil)
+	Err   error
+}
+
 // RouteMLCompleted claims one batch of ml_completed + routing_state='pending'
 // records and applies the routing policy to each. It is called from
 // jobs.kyc_router on an interval.
@@ -86,8 +95,16 @@ type routingDecision struct {
 // Concurrency: the batch SELECT takes row locks (FOR UPDATE SKIP LOCKED on
 // PostgreSQL), and every outcome UPDATE re-checks the record state, so two
 // router runs (or a router running against a resubmission) can never apply two
-// decisions to one record. Returns (routed, approved, rejected, manual).
-func (s *VerificationService) RouteMLCompleted(batchSize int) (routed, approved, rejected, manual int, err error) {
+// decisions to one record.
+//
+// Partial success (KYC-103): each record runs under its own savepoint. Without
+// one, the first failing statement aborts the PostgreSQL transaction, so every
+// later record in the batch fails too — while the function still reported
+// success. A failing record is now rolled back to its savepoint (leaving it
+// untouched for the next run), recorded in the returned per-record summary, and
+// the remaining records commit normally. Returns (routed, approved, rejected,
+// manual, outcomes).
+func (s *VerificationService) RouteMLCompleted(batchSize int) (routed, approved, rejected, manual int, outcomes []RouteOutcome, err error) {
 	if batchSize <= 0 {
 		batchSize = 50
 	}
@@ -104,29 +121,45 @@ func (s *VerificationService) RouteMLCompleted(batchSize int) (routed, approved,
 		}
 
 		for i := range recs {
-			if err := s.applyRouting(tx, &recs[i]); err != nil {
-				// Log and continue — a stuck record must not hold back the
-				// whole batch; the next run picks it up after the tx commits.
+			// One savepoint per record so a per-record failure cannot poison
+			// the whole batch.
+			sp := fmt.Sprintf("kyc_route_%d", i)
+			if err := tx.SavePoint(sp).Error; err != nil {
+				return fmt.Errorf("create savepoint %s: %w", sp, err)
+			}
+
+			if applyErr := s.applyRouting(tx, &recs[i]); applyErr != nil {
 				log.Printf("[KYC Router] applyRouting failed for %s: %v",
-					recs[i].ID, err)
+					recs[i].ID, applyErr)
+				if rbErr := tx.RollbackTo(sp).Error; rbErr != nil {
+					// Cannot isolate this record's failure: abort the batch so
+					// a half-applied write is never committed.
+					return fmt.Errorf("rollback savepoint %s: %w", sp, rbErr)
+				}
+				outcomes = append(outcomes, RouteOutcome{ID: recs[i].ID, Err: applyErr})
 				continue
 			}
+
 			routed++
+			state := "manual"
 			switch recs[i].Status {
 			case models.VerificationApproved:
 				approved++
+				state = "approved"
 			case models.VerificationRejected:
 				rejected++
+				state = "rejected"
 			default:
 				manual++
 			}
+			outcomes = append(outcomes, RouteOutcome{ID: recs[i].ID, State: state})
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, 0, nil, err
 	}
-	return routed, approved, rejected, manual, nil
+	return routed, approved, rejected, manual, outcomes, nil
 }
 
 // routerLockClauses returns FOR UPDATE SKIP LOCKED on PostgreSQL. The SQLite

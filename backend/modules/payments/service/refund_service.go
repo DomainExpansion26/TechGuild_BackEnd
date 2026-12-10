@@ -63,7 +63,7 @@ func NewRefundService(cfg *config.Config, provider paymentprovider.PaymentProvid
 // ============================================================
 // RequestRefund (client only)
 //
-// Allowed states: work_in_progress, submitted_for_release
+// Allowed states: work_in_progress, submitted_for_release, funded
 // Refund amount: milestone amount only (client fee stays with platform)
 // ============================================================
 
@@ -172,8 +172,13 @@ func (s *RefundService) RequestRefund(
 		if lockedMilestone.Status == models.MilestoneStatusRefundPending {
 			return apperrors.ErrRefStateRace
 		}
+		// QUEST-102: `funded` (escrow held, milestone payment funded) is a valid
+		// refund start state so a quest cancel can return a client's money
+		// before work begins. The reservation/transition mechanics below are
+		// unchanged, and terminal states (released/cancelled/refunded) still fail.
 		if lockedMilestone.Status != models.MilestoneStatusWorkInProgress &&
-			lockedMilestone.Status != models.MilestoneStatusSubmittedForRelease {
+			lockedMilestone.Status != models.MilestoneStatusSubmittedForRelease &&
+			lockedMilestone.Status != models.MilestoneStatusFunded {
 			return apperrors.ErrRefInvalidState
 		}
 

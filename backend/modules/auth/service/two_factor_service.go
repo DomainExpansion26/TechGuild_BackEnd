@@ -24,6 +24,9 @@ import (
 const (
 	twoFAMaxAttempts   = 5
 	twoFAAttemptWindow = 5 * time.Minute
+	// totpReplayTTL covers the full VerifyCode skew window (±30s around a 30s
+	// step) so a code stays marked used for as long as it could be accepted.
+	totpReplayTTL = 90 * time.Second
 )
 
 type TwoFactorService struct {
@@ -83,6 +86,25 @@ func (s *TwoFactorService) clearFailedAttempts(ctx context.Context, scope string
 		return
 	}
 	_ = s.redis.Del(ctx, twoFAAttemptKey(scope, userID)).Err()
+}
+
+// consumeTOTPCode records a successfully verified TOTP code for one skew
+// window so the same code cannot be replayed. AUTH-104: it fails closed — a nil
+// or unreachable Redis rejects the code rather than skipping replay protection.
+func (s *TwoFactorService) consumeTOTPCode(ctx context.Context, userID uuid.UUID, code string) error {
+	if s.redis == nil {
+		return apperrors.ErrServiceUnavailable
+	}
+	key := "totp:used:" + userID.String() + ":" + code
+	ok, err := s.redis.SetNX(ctx, key, "1", totpReplayTTL).Result()
+	if err != nil {
+		log.Printf("2fa totp replay record error (failing closed): %v", err)
+		return fmt.Errorf("2fa totp replay: %w", apperrors.ErrServiceUnavailable)
+	}
+	if !ok {
+		return errors.New("code already used")
+	}
+	return nil
 }
 
 // ---------- Setup ----------
@@ -169,6 +191,9 @@ func (s *TwoFactorService) VerifySetup(ctx context.Context, userID uuid.UUID, co
 		utils.LogSecurityEvent(utils.EventTwoFAVerifyFailed, userID.String(), "stage=setup")
 		return nil, errors.New("invalid code")
 	}
+	if err := s.consumeTOTPCode(ctx, userID, code); err != nil {
+		return nil, err
+	}
 	s.clearFailedAttempts(ctx, "setup", userID)
 
 	plainCodes, hashes, err := s.totp.GenerateRecoveryCodes(10)
@@ -179,20 +204,24 @@ func (s *TwoFactorService) VerifySetup(ctx context.Context, userID uuid.UUID, co
 	for _, h := range hashes {
 		codes = append(codes, models.UserRecoveryCode{UserID: userID, CodeHash: h})
 	}
-	if err := s.tfaRepo.ReplaceRecoveryCodes(userID, codes); err != nil {
-		return nil, err
-	}
-
 	now := time.Now()
-	if err := s.tfaRepo.UpdateStatus(userID, map[string]interface{}{
-		"status":             models.TwoFAStatusEnabled,
-		"verified_at":        now,
-		"pending_expires_at": nil,
-	}); err != nil {
-		return nil, err
-	}
-
-	if err := s.userRepo.UpdateTwoFactorEnabled(userID.String(), true); err != nil {
+	// AUTH-104: recovery codes, the TFA status and the user flag are one
+	// transaction so a partial failure cannot leave 2FA half-enabled.
+	err = postgres.DB.Transaction(func(tx *gorm.DB) error {
+		tfaTx := authrepo.NewTwoFactorRepositoryTx(tx)
+		if err := tfaTx.ReplaceRecoveryCodes(userID, codes); err != nil {
+			return err
+		}
+		if err := tfaTx.UpdateStatus(userID, map[string]interface{}{
+			"status":             models.TwoFAStatusEnabled,
+			"verified_at":        now,
+			"pending_expires_at": nil,
+		}); err != nil {
+			return err
+		}
+		return authrepo.NewUserRepositoryTx(tx).UpdateTwoFactorEnabled(userID.String(), true)
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -236,6 +265,9 @@ func (s *TwoFactorService) VerifyLogin(ctx context.Context, temporaryToken, code
 		s.recordFailedAttempt(ctx, "login", userID)
 		utils.LogSecurityEvent(utils.EventTwoFAVerifyFailed, userID.String(), "stage=login")
 		return nil, "", errors.New("invalid code")
+	}
+	if err := s.consumeTOTPCode(ctx, userID, code); err != nil {
+		return nil, "", err
 	}
 	s.clearFailedAttempts(ctx, "login", userID)
 	utils.LogSecurityEvent(utils.EventTwoFALoginSuccess, userID.String(), "")
@@ -318,6 +350,9 @@ func (s *TwoFactorService) RegenerateRecoveryCodes(ctx context.Context, userID u
 			s.recordFailedAttempt(ctx, "regen", userID)
 			return nil, errors.New("invalid authenticator code")
 		}
+		if err := s.consumeTOTPCode(ctx, userID, code); err != nil {
+			return nil, err
+		}
 		s.clearFailedAttempts(ctx, "regen", userID)
 	}
 
@@ -365,20 +400,30 @@ func (s *TwoFactorService) Disable(userID uuid.UUID, password, code string) erro
 	if !s.totp.VerifyCode(secret, code) {
 		return errors.New("invalid authenticator code")
 	}
-
-	if err := s.tfaRepo.UpdateStatus(userID, map[string]interface{}{
-		"status":      models.TwoFAStatusDisabled,
-		"verified_at": nil,
-	}); err != nil {
+	if err := s.consumeTOTPCode(context.Background(), userID, code); err != nil {
 		return err
 	}
 
-	if err := s.userRepo.UpdateTwoFactorEnabled(userID.String(), false); err != nil {
+	// AUTH-104: status, user flag and recovery-code purge are one transaction.
+	err = postgres.DB.Transaction(func(tx *gorm.DB) error {
+		tfaTx := authrepo.NewTwoFactorRepositoryTx(tx)
+		if err := tfaTx.UpdateStatus(userID, map[string]interface{}{
+			"status":      models.TwoFAStatusDisabled,
+			"verified_at": nil,
+		}); err != nil {
+			return err
+		}
+		if err := authrepo.NewUserRepositoryTx(tx).UpdateTwoFactorEnabled(userID.String(), false); err != nil {
+			return err
+		}
+		return tfaTx.InvalidateRecoveryCodes(userID)
+	})
+	if err != nil {
 		return err
 	}
 
 	utils.LogSecurityEvent(utils.EventTwoFADisabled, userID.String(), "")
-	return s.tfaRepo.InvalidateRecoveryCodes(userID)
+	return nil
 }
 
 // ---------- helper ----------

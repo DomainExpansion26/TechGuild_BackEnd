@@ -25,7 +25,7 @@ type PayoutMethodRepository interface {
 	ExistsByProviderMethodID(provider, providerMethodID string) (bool, error)
 	// NEW — webhook ke liye
 	GetByProviderMethodID(provider, providerMethodID string) (*models.PayoutMethod, error)
-	UpdateStatus(id uuid.UUID, status models.PayoutMethodStatus) error
+	UpdateStatus(id uuid.UUID, status models.PayoutMethodStatus, failureReason string) error
 	GetPrimaryByUser(userID uuid.UUID, purpose models.PayoutMethodPurpose) (*models.PayoutMethod, error)
 
 	WithTransaction(fn func(txRepo PayoutMethodRepository) error) error
@@ -166,11 +166,19 @@ func (r *payoutMethodRepository) GetByProviderMethodID(provider, providerMethodI
 	return &method, nil
 }
 
-func (r *payoutMethodRepository) UpdateStatus(id uuid.UUID, status models.PayoutMethodStatus) error {
+// UpdateStatus writes the new status, and (PAY-102) the provider's failure
+// reason when one is supplied. An empty reason leaves the column untouched so
+// the success path never clears or blanks it.
+func (r *payoutMethodRepository) UpdateStatus(id uuid.UUID, status models.PayoutMethodStatus, failureReason string) error {
+	updates := map[string]interface{}{"status": status}
+	if failureReason != "" {
+		updates["failure_reason"] = failureReason
+	}
+
 	res := r.db.
 		Model(&models.PayoutMethod{}).
 		Where("id = ?", id).
-		Update("status", status)
+		Updates(updates)
 	if res.Error != nil {
 		return res.Error
 	}

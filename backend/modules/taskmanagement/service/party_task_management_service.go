@@ -248,6 +248,13 @@ func (s *partyTaskManagementService) GetDashboard(userIDStr, questIDStr string) 
 		return nil, err
 	}
 
+	// TMD-101: active_quests is the caller's count of in-progress quests — the
+	// same set GetActiveQuests surfaces for this viewer — not a hardcoded 1.
+	activeQuests, err := s.questRepo.ListQuestsForPartyViewer(userID, string(models.QuestStatusInProgress))
+	if err != nil {
+		return nil, err
+	}
+
 	members := s.activeMembers(quest)
 	teamSize := len(members)
 	if quest.AcceptedPartyID == nil {
@@ -364,7 +371,7 @@ func (s *partyTaskManagementService) GetDashboard(userIDStr, questIDStr string) 
 		QuestStatus: string(quest.Status),
 		ClientName:  displayName(&quest.Client),
 		KPIs: taskmanagementdto.PartyTMDKPIs{
-			ActiveQuests:       1,
+			ActiveQuests:       len(activeQuests),
 			TotalMilestones:    len(quest.Milestones),
 			AssignedMilestones: assignedMilestones,
 			TeamMembers:        teamSize,

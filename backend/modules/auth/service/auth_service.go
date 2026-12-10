@@ -166,74 +166,54 @@ func (s *AuthService) VerifyEmail(req authdto.VerifyEmailRequest, device, ipAddr
 		return nil, "", errors.New("user not found")
 	}
 
-	// ✅ EDGE CASE FIX — Already verified user
+	requiresAccountType := user.AccountType == nil || *user.AccountType == ""
+
+	// Already-verified email (including a link re-issued after verification):
+	// consume the link, but issue no login tokens and award no points.
 	if user.EmailVerified {
 		_ = s.verificationRepo.SaveConsumedVerificationToken(req.Token, userID)
 		_ = s.verificationRepo.DeleteVerificationToken(req.Token)
-
-		requiresAccountType := user.AccountType == nil || *user.AccountType == ""
-
-		refreshToken, err := utils.GenerateRefreshToken(userID)
-		if err != nil {
-			return &authdto.VerifyEmailResponse{
-				Message:             "Email already verified. Please login to continue.",
-				RequiresAccountType: requiresAccountType,
-			}, "", nil
-		}
-
-		session := &models.UserSession{
-			UserID:       user.ID,
-			RefreshToken: refreshToken,
-			Device:       device,
-			IPAddress:    ipAddress,
-			UserAgent:    userAgent,
-			IsRevoked:    false,
-			ExpiresAt:    time.Now().Add(utils.RefreshTokenTTL),
-		}
-		if err := s.userRepo.CreateSession(session); err != nil {
-			return &authdto.VerifyEmailResponse{
-				Message:             "Email already verified. Please login to continue.",
-				RequiresAccountType: requiresAccountType,
-			}, "", nil
-		}
-
-		accessToken, err := utils.GenerateAccessToken(userID, session.ID.String())
-		if err != nil {
-			return &authdto.VerifyEmailResponse{
-				Message:             "Email already verified. Please login to continue.",
-				RequiresAccountType: requiresAccountType,
-			}, "", nil
-		}
-
 		return &authdto.VerifyEmailResponse{
-			Message:             "Email already verified.",
-			AccessToken:         accessToken,
-			ExpiresIn:           int(utils.AccessTokenTTL.Seconds()),
+			Message:             "Email already verified. Please login to continue.",
 			RequiresAccountType: requiresAccountType,
-		}, refreshToken, nil
+		}, "", nil
 	}
 
-	// Baaki flow same
-	err = s.userRepo.UpdateEmailVerified(userID, true)
-	if err != nil {
-		return nil, "", err
-	}
-
-	if user.Status == models.StatusPendingVerification {
-		if err := s.userRepo.UpdateUserStatus(userID, string(models.StatusActive)); err != nil {
-			return nil, "", err
+	// One transaction: flip email_verified only while still false and award +10
+	// only on that unverified->verified transition. If the award fails the
+	// transaction rolls the flag back and the token stays unconsumed (consumption
+	// happens after the transaction commits), so the user can retry.
+	transitioned := false
+	err = s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
+		ok, err := txRepo.MarkEmailVerifiedIfUnverified(userID)
+		if err != nil {
+			return err
 		}
-	}
-
-	err = s.verificationRepo.SaveConsumedVerificationToken(req.Token, userID)
+		if !ok {
+			return nil // verified concurrently by another request
+		}
+		transitioned = true
+		if user.Status == models.StatusPendingVerification {
+			if err := txRepo.UpdateUserStatus(userID, string(models.StatusActive)); err != nil {
+				return err
+			}
+		}
+		return txRepo.AddUserPoints(userID, 10)
+	})
 	if err != nil {
 		return nil, "", err
 	}
+
+	// Consume the one-time link only after the transaction commits.
+	_ = s.verificationRepo.SaveConsumedVerificationToken(req.Token, userID)
 	_ = s.verificationRepo.DeleteVerificationToken(req.Token)
 
-	_ = s.userRepo.AddUserPoints(userID, 10)
-
-	requiresAccountType := user.AccountType == nil || *user.AccountType == ""
+	if !transitioned {
+		return &authdto.VerifyEmailResponse{
+			Message:             "Email already verified. Please login to continue.",
+			RequiresAccountType: requiresAccountType,
+		}, "", nil
+	}
 
 	refreshToken, err := utils.GenerateRefreshToken(userID)
 	if err != nil {
@@ -495,6 +475,17 @@ func (s *AuthService) RefreshToken(oldToken string, device string, ipAddress str
 		return nil, "", errors.New("invalid refresh token")
 	}
 
+	// AUTH-101: a still-valid refresh token must not resurrect a session for a
+	// suspended / deactivated / deleted account. Same active-user rule as the
+	// access-token middleware (SEC-004).
+	user, err := s.userRepo.GetUserByID(userID)
+	if err != nil {
+		return nil, "", errors.New("invalid refresh token")
+	}
+	if user.Status != models.StatusActive {
+		return nil, "", errors.New("account is not active")
+	}
+
 	newRefreshToken, err := utils.GenerateRefreshToken(userID)
 	if err != nil {
 		return nil, "", err
@@ -670,17 +661,21 @@ func (s *AuthService) ChangePassword(userID string, sessionID string, req authdt
 		return err
 	}
 
-	if err := s.userRepo.UpdatePassword(user.ID.String(), hashedPassword); err != nil {
-		return err
-	}
-
 	// Revoke all OTHER sessions — keep current session alive
 	currentSessionUUID, err := uuid.Parse(sessionID)
 	if err != nil {
 		return errors.New("invalid session")
 	}
 
-	if err := s.userRepo.RevokeOtherSessions(user.ID.String(), currentSessionUUID); err != nil {
+	// AUTH-101: the password write and the session revoke share one
+	// transaction, so a failed revoke cannot leave the new password live while
+	// old sessions are still active.
+	if err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
+		if err := txRepo.UpdatePassword(user.ID.String(), hashedPassword); err != nil {
+			return err
+		}
+		return txRepo.RevokeOtherSessions(user.ID.String(), currentSessionUUID)
+	}); err != nil {
 		return err
 	}
 
@@ -714,10 +709,15 @@ func (s *AuthService) SetAccountTypeAuthenticated(userID string, accountType mod
 	}
 
 	err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
-		if err := txRepo.UpdateAccountType(userID, accountType); err != nil {
+		set, err := txRepo.SetAccountTypeIfUnset(userID, accountType)
+		if err != nil {
 			return err
 		}
-		// ✅ +20 points for selecting account type
+		if !set {
+			// AUTH-102: account type is immutable once chosen.
+			return apperrors.ErrAccountTypeAlreadySet
+		}
+		// ✅ +20 points for the first (and only) account-type selection
 		if err := txRepo.AddUserPoints(userID, 20); err != nil {
 			return err
 		}
