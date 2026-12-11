@@ -42,8 +42,22 @@ func (r *walletRepository) WithTransaction(fn func(txRepo WalletRepository) erro
 	})
 }
 
+// Create inserts a wallet, tolerating the unique user_id race: concurrent
+// first-use requests must not surface a duplicate-key error. On conflict the
+// existing row is loaded (and locked) back into w.
 func (r *walletRepository) Create(w *models.Wallet) error {
-	return r.db.Create(w).Error
+	res := r.db.Clauses(clause.OnConflict{DoNothing: true}).Create(w)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		existing, err := r.GetByUserIDForUpdate(w.UserID)
+		if err != nil {
+			return err
+		}
+		*w = *existing
+	}
+	return nil
 }
 
 func (r *walletRepository) GetByUserID(userID uuid.UUID) (*models.Wallet, error) {

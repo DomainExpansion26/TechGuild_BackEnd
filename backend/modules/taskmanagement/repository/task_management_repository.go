@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
@@ -25,7 +26,7 @@ type TaskManagementRepository interface {
 	UpdateMilestoneStatus(milestoneID uuid.UUID, status models.MilestoneStatus, approvedAt *time.Time) error
 	LogMilestoneApproval(log *models.MilestoneApprovalLog) error
 	UpdateQuestStatus(questID uuid.UUID, status models.QuestStatus) error
-	CreateQuestReview(review *models.QuestReview) error
+	UpsertQuestReview(review *models.QuestReview) error
 	CreateActivity(activity *models.QuestActivity) error
 	GetActivitiesByQuestID(questID uuid.UUID, since *time.Time, limit, offset int) ([]models.QuestActivity, int64, error)
 	GetRecentActivities(questID uuid.UUID, limit int) ([]models.QuestActivity, error)
@@ -164,8 +165,15 @@ func (r *taskManagementRepository) UpdateQuestStatus(questID uuid.UUID, status m
 	return r.db.Model(&models.Quest{}).Where("id = ?", questID).Update("status", status).Error
 }
 
-func (r *taskManagementRepository) CreateQuestReview(review *models.QuestReview) error {
-	return r.db.Create(review).Error
+// UpsertQuestReview stores the client's review for a quest. A quest keeps ONE
+// review: re-approving after a cancellation refreshes the existing row instead
+// of inserting a second one (QUEST-101 — quest_id is unique, so a plain insert
+// would abort the whole approve transaction on a re-approve).
+func (r *taskManagementRepository) UpsertQuestReview(review *models.QuestReview) error {
+	return r.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "quest_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"client_id", "rating", "feedback", "created_at"}),
+	}).Create(review).Error
 }
 
 func (r *taskManagementRepository) CreateActivity(activity *models.QuestActivity) error {

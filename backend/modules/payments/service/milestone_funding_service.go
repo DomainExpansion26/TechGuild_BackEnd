@@ -30,6 +30,21 @@ import (
 
 var ()
 
+// defaultProcessingFeeBps is the 5% processing fee applied when the operator has
+// not configured a rate. An explicit 0 bps is a deliberate 0% and is preserved
+// (PAY-103).
+const defaultProcessingFeeBps int64 = 500
+
+// resolveProcessingFeeBps returns the configured rate, or the 500 bps default
+// when it is unset (nil). A pointer to 0 means a deliberate 0% and is returned
+// as-is — the formula and rounding are untouched.
+func resolveProcessingFeeBps(configured *int64) int64 {
+	if configured == nil {
+		return defaultProcessingFeeBps
+	}
+	return *configured
+}
+
 // ============================================================
 // Service
 // ============================================================
@@ -148,14 +163,9 @@ func (s *MilestoneFundingService) FundMilestone(
 	}
 
 	// ---- 4. Fee calc ----
-	clientRateBps := s.cfg.ClientProcessingFeeBps
-	freelancerRateBps := s.cfg.FreelancerProcessingFeeBps
-	if clientRateBps == 0 {
-		clientRateBps = 500
-	}
-	if freelancerRateBps == 0 {
-		freelancerRateBps = 500
-	}
+	// Unset (nil) keeps the 500 bps default; a deliberate 0% stays 0 (PAY-103).
+	clientRateBps := resolveProcessingFeeBps(s.cfg.ClientProcessingFeeBps)
+	freelancerRateBps := resolveProcessingFeeBps(s.cfg.FreelancerProcessingFeeBps)
 
 	feeSplit, err := s.feeSvc.CalculateDualFee(
 		milestone.AmountMinor, clientRateBps, freelancerRateBps,
@@ -402,6 +412,12 @@ func (s *MilestoneFundingService) FundMilestone(
 		}
 
 		for _, e := range entries {
+			// PAY-103: a deliberate 0% fee makes the platform-fee entry zero.
+			// The ledger records money movement, so a zero movement is skipped
+			// rather than failing the funding.
+			if e.Amount == 0 {
+				continue
+			}
 			if err := s.ledgerSvc.Append(tx, e); err != nil {
 				return fmt.Errorf("append ledger entry: %w", err)
 			}

@@ -67,6 +67,22 @@ func splitName(fullName string) (string, string) {
 	return firstName, lastName
 }
 
+// linkOAuthIdentity binds the incoming provider identity to the account the
+// first time it is linked. Once an identity exists it must match exactly — a
+// different provider/subject is rejected and never overwrites the stored one
+// (AUTH-103).
+func linkOAuthIdentity(user *models.User, provider, subject string) error {
+	if user.OAuthID == nil {
+		user.OAuthProvider = stringPtr(provider)
+		user.OAuthID = stringPtr(subject)
+		return nil
+	}
+	if user.OAuthProvider == nil || *user.OAuthProvider != provider || *user.OAuthID != subject {
+		return errors.New("oauth identity does not match this account")
+	}
+	return nil
+}
+
 func (s *OAuthService) GoogleLogin(req authdto.GoogleLoginRequest, device, ipAddress, userAgent string) (*authdto.GoogleLoginResponse, string, error) {
 
 	req.Email = utils.NormalizeEmail(req.Email)
@@ -103,14 +119,9 @@ func (s *OAuthService) GoogleLogin(req authdto.GoogleLoginRequest, device, ipAdd
 				return nil, "", err
 			}
 		} else {
+			// AUTH-103: no IndividualProfile here — the profile row is created
+			// only after the account type is selected.
 			user = newUser
-			profile := &models.IndividualProfile{
-				UserID:        user.ID,
-				PublicUrlSlug: utils.GenerateSlug(firstName),
-			}
-			if err := s.userRepo.CreateProfile(profile); err != nil {
-				return nil, "", err
-			}
 		}
 	}
 
@@ -120,9 +131,8 @@ func (s *OAuthService) GoogleLogin(req authdto.GoogleLoginRequest, device, ipAdd
 	if user.OAuthID == nil && user.PasswordHash != "" {
 		return nil, "", errors.New("an account with this email already exists; please sign in with your password first")
 	}
-	if user.OAuthID == nil {
-		user.OAuthProvider = stringPtr("google")
-		user.OAuthID = stringPtr(req.GoogleID)
+	if err := linkOAuthIdentity(user, "google", req.GoogleID); err != nil {
+		return nil, "", err
 	}
 	if !user.EmailVerified {
 		user.EmailVerified = true
@@ -229,15 +239,9 @@ func (s *OAuthService) GitHubLogin(req authdto.GitHubLoginRequest, device, ipAdd
 				return nil, "", err
 			}
 		} else {
+			// AUTH-103: no IndividualProfile here — the profile row is created
+			// only after the account type is selected.
 			user = newUser
-			profile := &models.IndividualProfile{
-				UserID:        user.ID,
-				PublicUrlSlug: utils.GenerateSlug(firstName),
-				AvatarURL:     req.Avatar,
-			}
-			if err := s.userRepo.CreateProfile(profile); err != nil {
-				return nil, "", err
-			}
 		}
 	}
 
@@ -246,9 +250,8 @@ func (s *OAuthService) GitHubLogin(req authdto.GitHubLoginRequest, device, ipAdd
 	if user.OAuthID == nil && user.PasswordHash != "" {
 		return nil, "", errors.New("an account with this email already exists; please sign in with your password first")
 	}
-	if user.OAuthID == nil {
-		user.OAuthProvider = stringPtr("github")
-		user.OAuthID = stringPtr(req.GitHubID)
+	if err := linkOAuthIdentity(user, "github", req.GitHubID); err != nil {
+		return nil, "", err
 	}
 	if !user.EmailVerified {
 		user.EmailVerified = true

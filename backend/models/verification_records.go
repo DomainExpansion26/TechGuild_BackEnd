@@ -90,11 +90,24 @@ type VerificationRecord struct {
 	VerifiedAt       *time.Time
 	SubmittedAt      *time.Time
 
+	// BonusAwardedAt is the idempotency marker for the one-time KYC approval
+	// bonus: the +points are awarded only by the update that flips this from
+	// NULL, so a duplicate/replayed approve cannot double-award.
+	BonusAwardedAt *time.Time `gorm:"type:timestamp"`
+
 	// ---- NEW: AI/ML Pipeline Tracking ----
-	MLStatus         MLVerificationStatus `gorm:"size:20;default:'idle'"`
-	MLJobID          string               `gorm:"size:100"`
-	MLSubmittedAt    *time.Time
-	MLCompletedAt    *time.Time
+	MLStatus      MLVerificationStatus `gorm:"size:20;default:'idle'"`
+	MLJobID       string               `gorm:"size:100"`
+	MLSubmittedAt *time.Time
+	MLCompletedAt *time.Time
+
+	// MLEnqueuedAt is stamped ONLY after a successful Redis XADD (queueMLJob).
+	// A record with ml_status='queued' and ml_enqueued_at IS NULL has no
+	// confirmed stream entry yet; the ML queue recovery cron re-enqueues it
+	// (KYC-104). Set to NULL inside the submit transaction so a committed
+	// pending record is never stranded without a dispatch marker.
+	MLEnqueuedAt *time.Time `gorm:"type:timestamp;index"`
+
 	MLProcessingTime int    `gorm:"default:0"`
 	MLVendor         string `gorm:"size:100"`
 	MLModelVersion   string `gorm:"size:50"`

@@ -588,12 +588,19 @@ func (s *PartyService) AcceptInvitation(
 
 	now := time.Now()
 
+	// PARTY-101: an expired invitation can never be accepted — transition it to
+	// expired instead of letting it through.
+	if !invitation.ExpiresAt.IsZero() && !invitation.ExpiresAt.After(now) {
+		invitation.Status = models.InvitationExpired
+		invitation.RespondedAt = &now
+		if err := s.partyRepo.UpdateInvitation(invitation); err != nil {
+			return err
+		}
+		return errors.New("invitation has expired")
+	}
+
 	invitation.Status = models.InvitationAccepted
 	invitation.RespondedAt = &now
-
-	if err := s.partyRepo.UpdateInvitation(invitation); err != nil {
-		return err
-	}
 
 	member := models.PartyMember{
 		PartyID:  invitation.PartyID,
@@ -603,7 +610,14 @@ func (s *PartyService) AcceptInvitation(
 		JoinedAt: &now,
 	}
 
-	return s.partyRepo.AddMember(&member)
+	// PARTY-101: accept and membership grant are one unit — a failed AddMember
+	// must not leave the invitation marked accepted.
+	return s.partyRepo.WithTransaction(func(tx *partyrepo.PartyRepository) error {
+		if err := tx.UpdateInvitation(invitation); err != nil {
+			return err
+		}
+		return tx.AddMember(&member)
+	})
 }
 
 func (s *PartyService) RejectInvitation(
@@ -623,6 +637,11 @@ func (s *PartyService) RejectInvitation(
 
 	if invitation.InvitedUserID.String() != userID {
 		return errors.New("unauthorized")
+	}
+
+	// PARTY-101: same guard as accept — only a pending invitation can be rejected.
+	if invitation.Status != models.InvitationPending {
+		return errors.New("invitation already processed")
 	}
 
 	now := time.Now()
@@ -652,6 +671,12 @@ func (s *PartyService) RemoveMember(
 	userUUID, err := uuid.Parse(memberID)
 	if err != nil {
 		return errors.New("invalid member id")
+	}
+
+	// PARTY-101: the leader cannot remove themselves; leadership transfer/leave
+	// is a separate flow.
+	if userUUID == party.LeaderID {
+		return errors.New("party leader cannot be removed")
 	}
 
 	member, err := s.partyRepo.FindMember(party.ID, userUUID)

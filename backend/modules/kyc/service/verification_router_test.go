@@ -461,7 +461,7 @@ func setupRouterService(_ *gorm.DB, shadowMode bool, cohortPct int) *Verificatio
 
 func runRouter(t *testing.T, svc *VerificationService, batchSize int) (routed, approved, rejected, manual int) {
 	t.Helper()
-	routed, approved, rejected, manual, err := svc.RouteMLCompleted(batchSize)
+	routed, approved, rejected, manual, _, err := svc.RouteMLCompleted(batchSize)
 	if err != nil {
 		t.Fatalf("RouteMLCompleted: %v", err)
 	}
@@ -1798,7 +1798,7 @@ func TestRouterConcurrentRunsDoNotDoubleRoute(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, approved, _, _, err := svc.RouteMLCompleted(10)
+			_, approved, _, _, _, err := svc.RouteMLCompleted(10)
 			if err != nil {
 				t.Errorf("concurrent RouteMLCompleted: %v", err)
 				return

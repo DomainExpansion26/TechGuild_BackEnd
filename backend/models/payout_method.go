@@ -61,6 +61,10 @@ type PayoutMethod struct {
 
 	Status PayoutMethodStatus `gorm:"type:varchar(30);not null;default:'pending_verification';index"`
 
+	// FailureReason carries the provider's reason when fund-account validation
+	// (or a payout) fails, so support/ops can see why a destination was rejected.
+	FailureReason *string `gorm:"type:text"`
+
 	IsPrimary bool `gorm:"not null;default:false;index"`
 
 	Metadata datatypes.JSON `gorm:"type:jsonb"`

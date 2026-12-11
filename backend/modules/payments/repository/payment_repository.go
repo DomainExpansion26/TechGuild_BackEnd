@@ -30,8 +30,15 @@ type PaymentRepository interface {
 
 	WithTransaction(fn func(txRepo PaymentRepository) error) error
 	GetByProviderOrderID(provider, orderID string) (*models.Payment, error)
-	ListPendingOlderThan(minutes int) ([]models.Payment, error)
+	ListPendingOlderThan(minutes int, limit int) ([]models.Payment, error)
 }
+
+// Pending-payment batch bounds (PAY-101): reconciliation must never load an
+// unbounded set of stale rows in one query.
+const (
+	defaultPendingPaymentBatch = 200
+	maxPendingPaymentBatch     = 1000
+)
 
 type paymentRepository struct {
 	db *gorm.DB
@@ -180,11 +187,26 @@ func (r *paymentRepository) GetByProviderOrderID(provider, orderID string) (*mod
 	return &p, nil
 }
 
-func (r *paymentRepository) ListPendingOlderThan(minutes int) ([]models.Payment, error) {
+func (r *paymentRepository) ListPendingOlderThan(minutes int, limit int) ([]models.Payment, error) {
 	var payments []models.Payment
 	cutoff := time.Now().Add(-time.Duration(minutes) * time.Minute)
 
-	// 'pending' ya 'failed' status wale payments jo purane ho chuke hain
-	err := r.db.Where("status IN ('pending', 'failed') AND created_at < ?", cutoff).Find(&payments).Error
+	// PAY-101: bound each reconciliation pass. A non-positive limit falls back
+	// to the default; the cap stops a caller asking for the whole table.
+	if limit <= 0 {
+		limit = defaultPendingPaymentBatch
+	}
+	if limit > maxPendingPaymentBatch {
+		limit = maxPendingPaymentBatch
+	}
+
+	// 'pending' ya 'failed' status wale payments jo purane ho chuke hain.
+	// Deterministic order (oldest first, id as tiebreaker) so successive passes
+	// process every row exactly once as earlier ones leave the pending set.
+	err := r.db.
+		Where("status IN ('pending', 'failed') AND created_at < ?", cutoff).
+		Order("created_at ASC, id ASC").
+		Limit(limit).
+		Find(&payments).Error
 	return payments, err
 }

@@ -30,6 +30,11 @@ import (
 
 const maxSlugRetries = 3
 
+// cloudinaryDeleteFunc is an indirection over cloudinary.DeleteFromCloudinary so
+// tests can observe the exact public id + resource type of every delete without
+// hitting the real Cloudinary API (same pattern as the KYC cleanup job).
+var cloudinaryDeleteFunc = cloudinary.DeleteFromCloudinary
+
 type ProfileService struct {
 	cfg      *config.Config
 	userRepo authrepo.UserRepository
@@ -1386,11 +1391,8 @@ func (s *ProfileService) DeactivateAccount(userID string, req profiledto.Deactiv
 		return apperrors.ErrUserNotFound
 	}
 
-	if user.PasswordHash == "" {
-		return apperrors.ErrPasswordNotSet
-	}
-	if !utils.CheckPassword(req.Password, user.PasswordHash) {
-		return apperrors.ErrInvalidPassword
+	if err := requireReauthForSensitiveAction(user, req.Password); err != nil {
+		return err
 	}
 
 	user.Status = models.StatusDeactivated
@@ -1521,12 +1523,14 @@ func (s *ProfileService) DeleteAccountPermanently(userID string, password string
 		return apperrors.ErrUserNotFound
 	}
 
-	if user.PasswordHash == "" {
-		return apperrors.ErrPasswordNotSet
+	if err := requireReauthForSensitiveAction(user, password); err != nil {
+		return err
 	}
-	if !utils.CheckPassword(password, user.PasswordHash) {
-		return apperrors.ErrInvalidPassword
-	}
+
+	// PROFILE-101: purge the profile's Cloudinary assets and profile row before
+	// the user row is deleted, mirroring the scheduled-deletion cleanup in
+	// jobs/cleanup_job.go so both deletion paths behave the same.
+	s.purgeDeletedAccountProfile(user)
 
 	if err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
 		if err := txRepo.RevokeAllSessions(userID); err != nil {
@@ -1540,6 +1544,72 @@ func (s *ProfileService) DeleteAccountPermanently(userID string, password string
 
 	revokeUserInRedis(userID)
 	return nil
+}
+
+// requireReauthForSensitiveAction enforces re-authentication before a destructive
+// account action. Password accounts must present their password; OAuth-only
+// accounts (no password hash) are allowed through on the strength of their
+// authenticated OAuth session, which the controller has already verified belongs
+// to this user. Any other empty-password account is refused.
+func requireReauthForSensitiveAction(user *models.User, password string) error {
+	if user.PasswordHash != "" {
+		if !utils.CheckPassword(password, user.PasswordHash) {
+			return apperrors.ErrInvalidPassword
+		}
+		return nil
+	}
+	if user.OAuthProvider != nil && *user.OAuthProvider != "" &&
+		user.OAuthID != nil && *user.OAuthID != "" {
+		return nil
+	}
+	return apperrors.ErrPasswordNotSet
+}
+
+// purgeDeletedAccountProfile removes the Cloudinary assets referenced by the
+// user's profile and hard-deletes the profile row. Assets are deleted with the
+// same resource type they were uploaded with (avatar/logo "image", resume
+// "raw"). Best-effort: a Cloudinary failure must not block the deletion.
+func (s *ProfileService) purgeDeletedAccountProfile(user *models.User) {
+	if user == nil || user.AccountType == nil {
+		return
+	}
+
+	userID := user.ID.String()
+
+	switch *user.AccountType {
+	case models.AccountTypeIndividual:
+		profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
+		if err != nil {
+			return
+		}
+		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.AvatarURL); publicID != "" {
+			_ = cloudinaryDeleteFunc(publicID, "image")
+		}
+		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.ResumeURL); publicID != "" {
+			_ = cloudinaryDeleteFunc(publicID, "raw")
+		}
+		postgres.DB.Unscoped().Delete(profile)
+
+	case models.AccountTypeAgencyAdmin:
+		profile, err := s.userRepo.GetAgencyProfileByUserID(userID)
+		if err != nil {
+			return
+		}
+		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.LogoURL); publicID != "" {
+			_ = cloudinaryDeleteFunc(publicID, "image")
+		}
+		postgres.DB.Unscoped().Delete(profile)
+
+	case models.AccountTypeClientAdmin:
+		profile, err := s.userRepo.GetClientProfileByUserID(userID)
+		if err != nil {
+			return
+		}
+		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.LogoURL); publicID != "" {
+			_ = cloudinaryDeleteFunc(publicID, "image")
+		}
+		postgres.DB.Unscoped().Delete(profile)
+	}
 }
 
 // ================= UPLOAD + SAVE (ATOMIC) =================
