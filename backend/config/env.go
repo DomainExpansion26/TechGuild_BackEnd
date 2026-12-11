@@ -92,8 +92,8 @@ func LoadConfig() (*Config, error) {
 		RazorpayXKeySecret:     viper.GetString("RAZORPAYX_KEY_SECRET"),
 		RazorpayXAccountNumber: viper.GetString("RAZORPAYX_ACCOUNT_NUMBER"),
 
-		ClientProcessingFeeBps:     viper.GetInt64("CLIENT_PROCESSING_FEE_BPS"),
-		FreelancerProcessingFeeBps: viper.GetInt64("FREELANCER_PROCESSING_FEE_BPS"),
+		ClientProcessingFeeBps:     optionalInt64("CLIENT_PROCESSING_FEE_BPS"),
+		FreelancerProcessingFeeBps: optionalInt64("FREELANCER_PROCESSING_FEE_BPS"),
 
 		KYCPolicy: KYCPolicy{
 			ShadowMode:       viper.GetBool("KYC_SHADOW_MODE"),
@@ -232,6 +232,19 @@ func getIntWithDefault(key string, fallback int) int {
 		return fallback
 	}
 	return viper.GetInt(key)
+}
+
+// optionalInt64 returns nil when the key is absent from BOTH the environment
+// and the .env file, and a pointer to the declared value otherwise. It lets a
+// deliberate 0 be told apart from "not configured" (PAY-103), following the same
+// IsSet-vs-SetDefault rule getIntWithDefault documents: an operator-set 0 is
+// honoured, an unset key stays nil so the fee path can apply its own default.
+func optionalInt64(key string) *int64 {
+	if !viper.IsSet(key) {
+		return nil
+	}
+	v := viper.GetInt64(key)
+	return &v
 }
 
 // LogKYCShadowModeAssertion prints the Go shadow-mode value next to the Python

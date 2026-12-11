@@ -10,6 +10,11 @@ import (
 	"techguild-backend/models"
 )
 
+// cloudinaryDeleteFunc is an indirection over cloudinary.DeleteFromCloudinary so
+// tests can observe the exact public id + resource type of every delete without
+// hitting the real Cloudinary API.
+var cloudinaryDeleteFunc = cloudinary.DeleteFromCloudinary
+
 func StartCleanupJob() {
 	log.Println("Starting background cleanup job worker...")
 
@@ -69,17 +74,19 @@ func runCleanup() {
 
 						// Delete Avatar
 						if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.AvatarURL); publicID != "" {
-							_ = cloudinary.DeleteFromCloudinary(
+							_ = cloudinaryDeleteFunc(
 								publicID,
 								"image",
 							)
 						}
 
-						// Delete Resume
+						// Delete Resume (uploaded as a raw asset by
+						// UploadPDFToCloudinary — PROFILE-101: deleting it as
+						// "image" silently failed and left the file behind).
 						if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.ResumeURL); publicID != "" {
-							_ = cloudinary.DeleteFromCloudinary(
+							_ = cloudinaryDeleteFunc(
 								publicID,
-								"image",
+								"raw",
 							)
 						}
 
@@ -98,7 +105,7 @@ func runCleanup() {
 
 						// Delete Logo
 						if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.LogoURL); publicID != "" {
-							_ = cloudinary.DeleteFromCloudinary(
+							_ = cloudinaryDeleteFunc(
 								publicID,
 								"image",
 							)
@@ -119,7 +126,7 @@ func runCleanup() {
 
 						// Delete Logo
 						if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.LogoURL); publicID != "" {
-							_ = cloudinary.DeleteFromCloudinary(
+							_ = cloudinaryDeleteFunc(
 								publicID,
 								"image",
 							)
@@ -147,6 +154,7 @@ func runCleanup() {
 			user.FirstName = "Deleted"
 			user.LastName = "User"
 			user.Email = "deleted_" + user.ID.String() + "@deleted.local"
+			user.Phone = nil
 			user.PasswordHash = ""
 			user.TwoFactorEnabled = false
 			user.Status = models.StatusDeleted

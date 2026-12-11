@@ -8,12 +8,14 @@ import (
 	"net/url"
 	"strings"
 	"techguild-backend/apperrors"
+	"techguild-backend/database/postgres"
 	authrepo "techguild-backend/modules/auth/repository"
 	guildhalldto "techguild-backend/modules/guildhall/dto"
 	guildhallrepo "techguild-backend/modules/guildhall/repository"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"techguild-backend/models"
 )
@@ -314,6 +316,7 @@ func (s *GuildhallService) UpdatePost(
 		post.LinkURL = linkURL
 	}
 
+	optionsChanged := false
 	if req.Details != nil {
 		if post.Type == models.GuildhallPostPoll {
 			newOptions, err := guildhallPollOptionsFromMap(*req.Details)
@@ -324,15 +327,7 @@ func (s *GuildhallService) UpdatePost(
 			if err != nil {
 				return nil, err
 			}
-			if !sameGuildhallPollOptions(currentOptions, newOptions) {
-				hasVotes, err := s.voteRepo.HasVotes(postUUID)
-				if err != nil {
-					return nil, err
-				}
-				if hasVotes {
-					return nil, apperrors.ErrGuildhallPollOptionsLocked
-				}
-			}
+			optionsChanged = !sameGuildhallPollOptions(currentOptions, newOptions)
 		}
 
 		detailsJSON, err := json.Marshal(*req.Details)
@@ -345,10 +340,53 @@ func (s *GuildhallService) UpdatePost(
 		post.Details = detailsJSON
 	}
 
-	if err := s.postRepo.UpdatePost(post); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, apperrors.ErrGuildhallPostNotFound
+	// GUILD-101: the vote check and the write are one unit. The post row is
+	// locked (SELECT ... FOR UPDATE) and, when the options change, the "no votes
+	// yet" guard rides along in the UPDATE's WHERE clause — a vote landing
+	// between the read and the write can never be orphaned.
+	err = postgres.DB.Transaction(func(tx *gorm.DB) error {
+		var locked models.GuildhallPost
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&locked, "id = ?", postUUID).Error; err != nil {
+			return err
 		}
+
+		query := tx.Model(&models.GuildhallPost{}).
+			Where("id = ? AND author_id = ?", post.ID, post.AuthorID)
+		if optionsChanged {
+			query = query.Where(
+				"NOT EXISTS (SELECT 1 FROM guildhall_votes WHERE guildhall_votes.post_id = guildhall_posts.id)")
+		}
+
+		result := query.Updates(map[string]interface{}{
+			"title":    post.Title,
+			"content":  post.Content,
+			"link_url": post.LinkURL,
+			"details":  post.Details,
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			if optionsChanged {
+				var votes int64
+				if err := tx.Model(&models.GuildhallVote{}).
+					Where("post_id = ?", postUUID).
+					Count(&votes).Error; err != nil {
+					return err
+				}
+				if votes > 0 {
+					return apperrors.ErrGuildhallPollOptionsLocked
+				}
+			}
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, apperrors.ErrGuildhallPostNotFound
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -699,26 +737,51 @@ func (s *GuildhallService) CastPollVote(
 		return nil, err
 	}
 
-	post, err := s.postRepo.FindPostByID(postUUID)
+	// GUILD-101: lock the post row and read + validate + write in one unit, so
+	// a concurrent options edit can never accept a vote for an option that no
+	// longer exists (and return the existing invalid-option error when it does).
+	var post *models.GuildhallPost
+	err = postgres.DB.Transaction(func(tx *gorm.DB) error {
+		var locked models.GuildhallPost
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&locked, "id = ?", postUUID).Error; err != nil {
+			return err
+		}
+		if locked.Type != models.GuildhallPostPoll {
+			return apperrors.ErrGuildhallInvalidPoll
+		}
+
+		options, err := guildhallPollOptions(locked.Details)
+		if err != nil {
+			return err
+		}
+		selectedOption, err := findGuildhallPollOption(options, req.Option)
+		if err != nil {
+			return err
+		}
+
+		vote := models.GuildhallVote{
+			PostID: postUUID,
+			UserID: userUUID,
+			Option: selectedOption,
+		}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{
+				{Name: "post_id"},
+				{Name: "user_id"},
+			},
+			DoUpdates: clause.AssignmentColumns([]string{"option", "updated_at"}),
+		}).Create(&vote).Error; err != nil {
+			return err
+		}
+
+		post = &locked
+		return nil
+	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, apperrors.ErrGuildhallPostNotFound
 	}
 	if err != nil {
-		return nil, err
-	}
-	if post.Type != models.GuildhallPostPoll {
-		return nil, apperrors.ErrGuildhallInvalidPoll
-	}
-
-	options, err := guildhallPollOptions(post.Details)
-	if err != nil {
-		return nil, err
-	}
-	selectedOption, err := findGuildhallPollOption(options, req.Option)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.voteRepo.Cast(postUUID, userUUID, selectedOption); err != nil {
 		return nil, err
 	}
 

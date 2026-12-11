@@ -132,9 +132,11 @@ type Config struct {
 	RazorpayXKeyID         string
 	RazorpayXKeySecret     string
 	RazorpayXAccountNumber string
-	// NEW — Fee configuration
-	ClientProcessingFeeBps     int64 // 500 = 5.00%
-	FreelancerProcessingFeeBps int64 // 500 = 5.00%
+	// NEW — Fee configuration. Pointers so an unset rate (nil) is
+	// distinguishable from a deliberate 0% (PAY-103): nil keeps the 500 bps
+	// (5%) default, &0 stays 0%.
+	ClientProcessingFeeBps     *int64 // nil = unset (default 500 bps); &0 = 0%
+	FreelancerProcessingFeeBps *int64 // nil = unset (default 500 bps); &0 = 0%
 
 	// KYC Phase 3: Go router policy + interval. Loaded from env in env.go.
 	KYCPolicy             KYCPolicy

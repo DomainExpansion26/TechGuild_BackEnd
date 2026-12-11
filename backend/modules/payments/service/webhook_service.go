@@ -227,7 +227,7 @@ func (s *WebhookService) handleFundAccountVerified(event *paymentprovider.Webhoo
 		return nil
 	}
 
-	if err := s.payoutRepo.UpdateStatus(method.ID, models.PayoutMethodStatusVerified); err != nil {
+	if err := s.payoutRepo.UpdateStatus(method.ID, models.PayoutMethodStatusVerified, ""); err != nil {
 		return err
 	}
 	log.Printf("razorpay: payout method %s verified", method.ID)
@@ -248,10 +248,13 @@ func (s *WebhookService) handleFundAccountFailed(event *paymentprovider.WebhookE
 		return err
 	}
 
-	if err := s.payoutRepo.UpdateStatus(method.ID, models.PayoutMethodStatusFailed); err != nil {
+	// PAY-102: persist why verification failed so support/ops can diagnose the
+	// rejected payout destination.
+	reason := extractFundAccountFailureReason(event.Raw)
+	if err := s.payoutRepo.UpdateStatus(method.ID, models.PayoutMethodStatusFailed, reason); err != nil {
 		return err
 	}
-	log.Printf("razorpay: payout method %s failed", method.ID)
+	log.Printf("razorpay: payout method %s failed reason=%q", method.ID, reason)
 	return nil
 }
 
@@ -577,6 +580,33 @@ func extractFundAccountID(raw map[string]any) string {
 	}
 	id, _ := entity["id"].(string)
 	return id
+}
+
+// extractFundAccountFailureReason reads the validation-failure reason from a
+// fund_account.* payload. RazorpayX puts it either directly on the entity
+// (failure_reason) or inside an error object (error.description); accept both.
+func extractFundAccountFailureReason(raw map[string]any) string {
+	payload, ok := raw["payload"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	fa, ok := payload["fund_account"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	entity, ok := fa["entity"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if reason, ok := entity["failure_reason"].(string); ok && reason != "" {
+		return reason
+	}
+	if errObj, ok := entity["error"].(map[string]any); ok {
+		if desc, ok := errObj["description"].(string); ok {
+			return desc
+		}
+	}
+	return ""
 }
 
 // extractPaymentIDs returns (order_id, payment_id) from payment event payload.

@@ -127,6 +127,11 @@ func main() {
 
 	kycjobs.StartKYCRouter(context.Background(), verificationService, cfg.RouterIntervalSeconds, 50)
 
+	// KYC-104: re-enqueue records whose Redis publish never confirmed (e.g.
+	// Redis was down at submit). Runs before the 24h stale-ML escalator so a
+	// retried record is processed instead of being sent to manual review.
+	kycjobs.StartMLQueueRecovery(context.Background(), verificationService)
+
 	// --------------------------------------------------
 	// Quest Milestone flow
 	// --------------------------------------------------
