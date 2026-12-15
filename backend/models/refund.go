@@ -39,6 +39,12 @@ type Refund struct {
 	Reason        string `gorm:"type:text"`
 	FailureReason string `gorm:"type:text"`
 
+	// PriorMilestoneStatus / PriorEscrowStatus record the state to restore when
+	// an asynchronous refund fails. On refund.failed the refund_pending
+	// reservation is reverted to these so the milestone is recoverable (PAY-002).
+	PriorMilestoneStatus string `gorm:"type:varchar(50);not null;default:''" json:"-"`
+	PriorEscrowStatus    string `gorm:"type:varchar(50);not null;default:''" json:"-"`
+
 	IdempotencyKey string `gorm:"type:varchar(255);not null;uniqueIndex:uniq_refund_idem"`
 
 	CompletedAt *time.Time

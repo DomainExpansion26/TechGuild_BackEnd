@@ -22,7 +22,9 @@ type UserRepository interface {
 	DeleteUser(userID string) error
 	UpdateUserStatus(userID string, status string) error
 	UpdateEmailVerified(userID string, verified bool) error
+	MarkEmailVerifiedIfUnverified(userID string) (bool, error)
 	UpdateAccountType(userID string, accountType models.AccountType) error
+	SetAccountTypeIfUnset(userID string, accountType models.AccountType) (bool, error)
 	AddUserPoints(userID string, points int) error
 
 	CreateSession(session *models.UserSession) error
@@ -137,6 +139,20 @@ func (r *userRepository) UpdateEmailVerified(userID string, verified bool) error
 		Update("email_verified", verified).Error
 }
 
+// MarkEmailVerifiedIfUnverified flips email_verified to true only while it is
+// still false, returning whether this call performed the transition. This makes
+// verification single-use independently of the Redis link state.
+func (r *userRepository) MarkEmailVerifiedIfUnverified(userID string) (bool, error) {
+	res := r.db.
+		Model(&models.User{}).
+		Where("id = ? AND email_verified = ?", userID, false).
+		Update("email_verified", true)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
 func (r *userRepository) DeleteUser(userID string) error {
 	return r.db.Where("id = ?", userID).Delete(&models.User{}).Error
 }
@@ -153,6 +169,23 @@ func (r *userRepository) UpdateAccountType(userID string, accountType models.Acc
 			"account_type": accountType,
 			"rank":         "F",
 		}).Error
+}
+
+// SetAccountTypeIfUnset applies the account type (and the rank reset that goes
+// with a fresh assignment) only when none is chosen yet. Returns whether this
+// call performed the assignment, so the +20 award can be tied to it.
+func (r *userRepository) SetAccountTypeIfUnset(userID string, accountType models.AccountType) (bool, error) {
+	res := r.db.
+		Model(&models.User{}).
+		Where("id = ? AND (account_type IS NULL OR account_type = '')", userID).
+		Updates(map[string]interface{}{
+			"account_type": accountType,
+			"rank":         "F",
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
 }
 
 func (r *userRepository) AddUserPoints(userID string, points int) error {

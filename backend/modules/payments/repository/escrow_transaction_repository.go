@@ -13,7 +13,7 @@ type EscrowTransactionRepository interface {
 	Create(escrow *models.EscrowTransaction) error
 	GetByID(id uuid.UUID) (*models.EscrowTransaction, error)
 	GetByQuestMilestoneID(questMilestoneID uuid.UUID) (*models.EscrowTransaction, error)
-	GetByReleaseIdempotencyKey(key string) (*models.EscrowTransaction, error)
+	GetByReleaseIdempotencyKey(questMilestoneID uuid.UUID, key string) (*models.EscrowTransaction, error)
 	UpdateStatus(id uuid.UUID, status models.EscrowStatus) error
 	MarkHeld(id uuid.UUID, providerEscrowID string) error
 	MarkReleased(id uuid.UUID) error
@@ -71,9 +71,11 @@ func (r *escrowTransactionRepository) GetByQuestMilestoneID(questMilestoneID uui
 	return &e, nil
 }
 
-func (r *escrowTransactionRepository) GetByReleaseIdempotencyKey(key string) (*models.EscrowTransaction, error) {
+func (r *escrowTransactionRepository) GetByReleaseIdempotencyKey(questMilestoneID uuid.UUID, key string) (*models.EscrowTransaction, error) {
 	var e models.EscrowTransaction
-	err := r.db.Where("release_idempotency_key = ?", key).First(&e).Error
+	err := r.db.
+		Where("quest_milestone_id = ? AND release_idempotency_key = ?", questMilestoneID, key).
+		First(&e).Error
 	if err != nil {
 		return nil, err
 	}

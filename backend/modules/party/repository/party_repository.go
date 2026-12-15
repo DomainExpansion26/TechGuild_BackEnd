@@ -1,17 +1,38 @@
 package repository
 
 import (
+	"time"
+
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 type PartyRepository struct {
+	db *gorm.DB
 }
 
 func NewPartyRepository() *PartyRepository {
 	return &PartyRepository{}
+}
+
+// conn returns the transaction-scoped handle when this repo was produced by
+// WithTransaction, otherwise the package database.
+func (r *PartyRepository) conn() *gorm.DB {
+	if r.db != nil {
+		return r.db
+	}
+	return postgres.DB
+}
+
+// WithTransaction runs fn inside one DB transaction. Writes issued through the
+// repo passed to fn commit or roll back together.
+func (r *PartyRepository) WithTransaction(fn func(txRepo *PartyRepository) error) error {
+	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+		return fn(&PartyRepository{db: tx})
+	})
 }
 
 // Create Party
@@ -144,7 +165,7 @@ func (r *PartyRepository) AddMember(
 	member *models.PartyMember,
 ) error {
 
-	return postgres.DB.Create(member).Error
+	return r.conn().Create(member).Error
 }
 
 func (r *PartyRepository) UpdateMember(
@@ -221,7 +242,7 @@ func (r *PartyRepository) UpdateInvitation(
 	invitation *models.PartyInvitation,
 ) error {
 
-	return postgres.DB.Save(invitation).Error
+	return r.conn().Save(invitation).Error
 }
 
 func (r *PartyRepository) FindInvitationByID(
@@ -383,8 +404,11 @@ func (r *PartyRepository) FindInvitationByUser(
 
 	var invitation models.PartyInvitation
 
+	// PARTY-101: only a live pending invite blocks a re-invite; a rejected or
+	// expired row (including a pending row whose expiry passed) must not.
 	err := postgres.DB.
-		Where("party_id = ? AND invited_user_id = ?", partyID, userID).
+		Where("party_id = ? AND invited_user_id = ? AND status = ? AND expires_at > ?",
+			partyID, userID, models.InvitationPending, time.Now()).
 		First(&invitation).Error
 
 	if err != nil {

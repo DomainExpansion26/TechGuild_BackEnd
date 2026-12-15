@@ -551,14 +551,22 @@ func (s *taskManagementService) ApproveQuest(clientIDStr, questIDStr string, req
 		return nil, errors.New("cannot approve a quest with zero milestones")
 	}
 
+	// Every milestone must be in a terminal state (released, refunded or
+	// cancelled). A refunded milestone must NOT block the released earnings of
+	// the others — the unlock below is computed per released milestone (PAY-004).
 	for _, m := range quest.Milestones {
-		if m.Status != models.MilestoneStatusReleased {
+		switch m.Status {
+		case models.MilestoneStatusReleased,
+			models.MilestoneStatusRefunded,
+			models.MilestoneStatusCancelled:
+		default:
 			return nil, apperrors.ErrTMDAllMilestonesNotDone
 		}
 	}
 
-	// Status alone is not proof of payment: require the money to have actually moved
-	// (MilestonePayment released + EscrowTransaction released) for every milestone.
+	// Status alone is not proof of payment: require the money to have actually
+	// moved (MilestonePayment released + EscrowTransaction released) for every
+	// released milestone. Refunded/cancelled milestones are ignored here.
 	if err := s.repo.VerifyQuestFullySettled(quest.ID); err != nil {
 		return nil, apperrors.ErrTMDAllMilestonesNotDone
 	}
@@ -584,7 +592,7 @@ func (s *taskManagementService) ApproveQuest(clientIDStr, questIDStr string, req
 			return apperrors.ErrTMDQuestAlreadyCompleted
 		}
 
-		if err := repo.CreateQuestReview(&models.QuestReview{
+		if err := repo.UpsertQuestReview(&models.QuestReview{
 			QuestID:  quest.ID,
 			ClientID: clientUUID,
 			Rating:   req.Rating,
@@ -1215,6 +1223,14 @@ func (s *taskManagementService) validateTaskAssignee(quest *models.Quest, assign
 // freelancer (team lead) unconditionally, and an active party member only on
 // milestones assigned to them.
 func (s *taskManagementService) authorizeTaskWrite(quest *models.Quest, milestone *models.QuestMilestone, userID uuid.UUID) error {
+	// TMD-101: a completed/cancelled quest is terminal — its tasks must never be
+	// created or edited, regardless of the caller's role. Both the create
+	// (CreateMilestoneTask) and update (UpdateTaskStatus) paths call this, and
+	// the caller already loaded the quest, so no extra query is needed.
+	if quest.Status == models.QuestStatusCompleted || quest.Status == models.QuestStatusCancelled {
+		return apperrors.ErrQuestAlreadyFinished
+	}
+
 	if quest.ClientID == userID {
 		return nil
 	}

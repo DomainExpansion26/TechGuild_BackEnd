@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	paymentprovider "techguild-backend/integrations/paymentprovider"
 )
 
@@ -85,9 +86,17 @@ func (v *RazorpayWebhookVerifier) ParseEvent(payload []byte) (*paymentprovider.W
 // extractRazorpayEventID looks for a stable ID inside the payload.
 // Falls back to combining event type + payload id + created_at.
 func extractRazorpayEventID(raw map[string]any) string {
-	// Try payload.<entity>.id first
+	// Try payload.<entity>.id first. Iterate the payload keys in sorted order:
+	// ranging a Go map is randomised, so the same delivery could otherwise be
+	// deduped under a different id on retry and processed twice (PAY-003).
 	if p, ok := raw["payload"].(map[string]any); ok {
-		for _, v := range p {
+		keys := make([]string, 0, len(p))
+		for k := range p {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := p[k]
 			if entity, ok := v.(map[string]any); ok {
 				if inner, ok := entity["entity"].(map[string]any); ok {
 					if id, ok := inner["id"].(string); ok && id != "" {

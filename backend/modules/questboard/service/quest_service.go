@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"techguild-backend/apperrors"
+	"techguild-backend/database/postgres"
 	authrepo "techguild-backend/modules/auth/repository"
 	partyrepo "techguild-backend/modules/party/repository"
 	paymentsdto "techguild-backend/modules/payments/dto"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 
 	"techguild-backend/models"
 	"techguild-backend/utils"
@@ -564,9 +566,12 @@ func (s *questService) GetQuestDetails(userID string, questID string) (*questboa
 // ============================================================
 // Allowed on: open, published, in_progress
 // Not allowed on: cancelled, completed
-// Every milestone in a refundable state (work_in_progress,
-// submitted_for_release) is refunded through paymentssvc.RefundService; the quest only
-// becomes cancelled once each of those succeeded.
+// Captured milestones (work_in_progress, submitted_for_release, funded) are
+// refunded through paymentssvc.RefundService; a funding_pending milestone holds
+// no captured money, so its checkout intent is voided instead. The quest only
+// becomes cancelled once no captured escrow is left held — if a refund fails,
+// the quest stays in its current (recoverable) state and the cancel can be
+// retried, replaying the idempotent refunds.
 func (s *questService) RejectQuest(userID string, questID string, req questboarddto.RejectQuestBody) (*questboarddto.RejectQuestResponse, error) {
 	clientUUID, err := uuid.Parse(userID)
 	if err != nil {
@@ -613,27 +618,55 @@ func (s *questService) RejectQuest(userID string, questID string, req questboard
 
 	var refundedMinor int64
 	var refundedCount int
+	var cancelledPendingCount int
 	for i := range milestones {
 		m := &milestones[i]
-		if m.Status != models.MilestoneStatusWorkInProgress &&
-			m.Status != models.MilestoneStatusSubmittedForRelease {
+		switch m.Status {
+		case models.MilestoneStatusWorkInProgress,
+			models.MilestoneStatusSubmittedForRelease,
+			models.MilestoneStatusFunded:
+			if s.refundSvc == nil {
+				return nil, errors.New("refund service is not configured")
+			}
+			res, err := s.refundSvc.RequestRefund(userID, questID, m.ID.String(), paymentsdto.RequestRefundBody{
+				Reason:         reason,
+				IdempotencyKey: fmt.Sprintf("quest:%s:cancel:%s", questID, m.ID),
+			})
+			if err != nil {
+				if skippableCancelRefundError(err) {
+					continue
+				}
+				return nil, fmt.Errorf("refund failed for milestone %s: %w", m.ID, err)
+			}
+			refundedCount++
+			refundedMinor += res.RefundAmountMinor
+
+		case models.MilestoneStatusFundingPending:
+			// QUEST-102: the async checkout never captured money, so there is
+			// nothing to refund — void the pending funding intent only.
+			if err := s.cancelPendingFundingIntent(m); err != nil {
+				return nil, fmt.Errorf("cancel pending funding for milestone %s: %w", m.ID, err)
+			}
+			cancelledPendingCount++
+
+		default:
 			continue
 		}
-		if s.refundSvc == nil {
-			return nil, errors.New("refund service is not configured")
-		}
-		res, err := s.refundSvc.RequestRefund(userID, questID, m.ID.String(), paymentsdto.RequestRefundBody{
-			Reason:         reason,
-			IdempotencyKey: fmt.Sprintf("quest:%s:cancel:%s", questID, m.ID),
-		})
-		if err != nil {
-			if skippableCancelRefundError(err) {
-				continue
-			}
-			return nil, fmt.Errorf("refund failed for milestone %s: %w", m.ID, err)
-		}
-		refundedCount++
-		refundedMinor += res.RefundAmountMinor
+	}
+
+	// QUEST-102: never cancel the quest while captured escrow is still held.
+	// Anything that still holds escrow here is money we did not give back (a
+	// refund that could not start, a disputed milestone, ...). Abort and leave
+	// the quest in its current state; refunds are idempotent, so a retry picks
+	// up where this attempt stopped instead of stranding funds.
+	var strandedEscrow int64
+	if err := postgres.DB.Model(&models.EscrowTransaction{}).
+		Where("quest_id = ? AND status = ?", quest.ID, models.EscrowStatusHeld).
+		Count(&strandedEscrow).Error; err != nil {
+		return nil, fmt.Errorf("verify escrow refunds: %w", err)
+	}
+	if strandedEscrow > 0 {
+		return nil, apperrors.ErrQuestCancelEscrowStranded
 	}
 
 	quest.Status = models.QuestStatusCancelled
@@ -653,8 +686,14 @@ func (s *questService) RejectQuest(userID string, questID string, req questboard
 	})
 
 	message := "Quest has been cancelled successfully"
-	if refundedCount > 0 {
+	switch {
+	case refundedCount > 0 && cancelledPendingCount > 0:
+		message = fmt.Sprintf("Quest cancelled: %d milestone refund(s) initiated and %d pending funding(s) cancelled",
+			refundedCount, cancelledPendingCount)
+	case refundedCount > 0:
 		message = fmt.Sprintf("Quest cancelled and %d milestone refund(s) initiated", refundedCount)
+	case cancelledPendingCount > 0:
+		message = fmt.Sprintf("Quest cancelled and %d pending funding(s) cancelled", cancelledPendingCount)
 	}
 
 	return &questboarddto.RejectQuestResponse{
@@ -664,6 +703,44 @@ func (s *questService) RejectQuest(userID string, questID string, req questboard
 		EscrowRefundAmount: utils.PaiseToRupees(refundedMinor),
 		Message:            message,
 	}, nil
+}
+
+// cancelPendingFundingIntent voids a funding_pending milestone's checkout. The
+// async order was created but no money moved (payment, escrow and milestone
+// payment are all still pending), so there is nothing to refund — only the
+// local intent to cancel. Every write is conditional on the row still being
+// pending, so a capture that landed in the meantime leaves a now-funded,
+// escrow-held milestone and this returns ErrQuestCancelFundingRace: the caller
+// re-runs and refunds it instead of cancelling under a held escrow.
+func (s *questService) cancelPendingFundingIntent(m *models.QuestMilestone) error {
+	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.QuestMilestone{}).
+			Where("id = ? AND status = ?", m.ID, models.MilestoneStatusFundingPending).
+			Update("status", models.MilestoneStatusCancelled)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return apperrors.ErrQuestCancelFundingRace
+		}
+
+		if err := tx.Model(&models.MilestonePayment{}).
+			Where("quest_milestone_id = ? AND status = ?", m.ID, models.MilestonePaymentPending).
+			Update("status", models.MilestonePaymentFailed).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.EscrowTransaction{}).
+			Where("quest_milestone_id = ? AND status = ?", m.ID, models.EscrowStatusPending).
+			Update("status", models.EscrowStatusFailed).Error; err != nil {
+			return err
+		}
+		// Cancelling the payment is what rejects a late capture or the
+		// reconciliation job: MarkPaymentCaptured only proceeds from
+		// pending/failed, so a captured webhook after this is a no-op.
+		return tx.Model(&models.Payment{}).
+			Where("quest_milestone_id = ? AND status = ?", m.ID, models.PaymentStatusPending).
+			Update("status", models.PaymentStatusCancelled).Error
+	})
 }
 
 // skippableCancelRefundError reports refund failures that mean "this milestone

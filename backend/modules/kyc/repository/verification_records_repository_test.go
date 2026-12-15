@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"techguild-backend/apperrors"
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 )
@@ -334,5 +336,109 @@ func TestGetAutoEligibleQueue_ExcludesRecordsPulledForReview(t *testing.T) {
 	}
 	if total != 0 || len(records) != 0 {
 		t.Fatalf("record with bulk_review_requested_at was returned from the auto-eligible queue")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// KYC-101: approved is terminal; approve actions are status-guarded
+// ---------------------------------------------------------------------------
+
+// An approved record must be visible to status lookup (terminal), so callers do
+// not create a fresh draft for an already-verified user.
+func TestGetActiveVerificationByUser_ReturnsApprovedRecord(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	record := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.Status = models.VerificationApproved
+	})
+
+	repo := NewVerificationRecordsRepository()
+	got, err := repo.GetActiveVerificationByUser(user.ID.String())
+	if err != nil {
+		t.Fatalf("GetActiveVerificationByUser returned an error: %v", err)
+	}
+	if got.ID != record.ID || got.Status != models.VerificationApproved {
+		t.Fatalf("got (id=%s status=%s), want (id=%s status=approved)", got.ID, got.Status, record.ID)
+	}
+}
+
+// Approving a non-pending record must be rejected and leave the record as-is.
+func TestApproveVerification_RejectsNonPending(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	record := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.Status = models.VerificationApproved
+	})
+
+	repo := NewVerificationRecordsRepository()
+	if err := repo.ApproveVerification(record.ID.String()); !errors.Is(err, apperrors.ErrInvalidState) {
+		t.Fatalf("ApproveVerification on an approved record = %v, want apperrors.ErrInvalidState", err)
+	}
+
+	var got models.VerificationRecord
+	if err := db.First(&got, "id = ?", record.ID).Error; err != nil {
+		t.Fatalf("reload record: %v", err)
+	}
+	if got.Status != models.VerificationApproved {
+		t.Fatalf("status = %q, want approved (unchanged)", got.Status)
+	}
+
+	// A pending record still transitions.
+	pending := seedVerificationRecord(t, db, user.ID, nil)
+	if err := repo.ApproveVerification(pending.ID.String()); err != nil {
+		t.Fatalf("ApproveVerification on a pending record returned an error: %v", err)
+	}
+}
+
+// A duplicate bulk approve (all records already decided) is a no-op: no status
+// change and no side-effect hook.
+func TestBulkApprove_NoopOnNonPending(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	record := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.Status = models.VerificationApproved
+	})
+
+	repo := NewVerificationRecordsRepository()
+	hookCalls := 0
+	err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(), func(*gorm.DB, *models.VerificationRecord) error {
+		hookCalls++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("BulkApprove on a non-pending record returned an error: %v", err)
+	}
+	if hookCalls != 0 {
+		t.Fatalf("side-effect hook ran %d time(s), want 0", hookCalls)
+	}
+
+	var got models.VerificationRecord
+	if err := db.First(&got, "id = ?", record.ID).Error; err != nil {
+		t.Fatalf("reload record: %v", err)
+	}
+	if got.Status != models.VerificationApproved {
+		t.Fatalf("status = %q, want approved (unchanged)", got.Status)
+	}
+}
+
+// A manual action on a non-pending record must be rejected with no audit entry.
+func TestMarkManualAction_RejectsNonPending(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	record := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.Status = models.VerificationApproved
+	})
+
+	repo := NewVerificationRecordsRepository()
+	if err := repo.MarkManualAction(record.ID.String(), "approve", uuid.New(), ""); err == nil {
+		t.Fatal("MarkManualAction on an approved record must be rejected")
+	}
+
+	var audits int64
+	if err := db.Model(&models.VerificationAuditLog{}).Where("verification_id = ?", record.ID).Count(&audits).Error; err != nil {
+		t.Fatalf("count audit logs: %v", err)
+	}
+	if audits != 0 {
+		t.Fatalf("audit entries written for a rejected non-pending action: %d", audits)
 	}
 }

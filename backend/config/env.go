@@ -177,8 +177,8 @@ func LoadConfig() (*Config, error) {
 		RazorpayXKeySecret:     viper.GetString("RAZORPAYX_KEY_SECRET"),
 		RazorpayXAccountNumber: viper.GetString("RAZORPAYX_ACCOUNT_NUMBER"),
 
-		ClientProcessingFeeBps:     viper.GetInt64("CLIENT_PROCESSING_FEE_BPS"),
-		FreelancerProcessingFeeBps: viper.GetInt64("FREELANCER_PROCESSING_FEE_BPS"),
+		ClientProcessingFeeBps:     optionalInt64("CLIENT_PROCESSING_FEE_BPS"),
+		FreelancerProcessingFeeBps: optionalInt64("FREELANCER_PROCESSING_FEE_BPS"),
 
 		KYCPolicy: KYCPolicy{
 			ShadowMode:       viper.GetBool("KYC_SHADOW_MODE"),
@@ -233,26 +233,60 @@ func LoadConfig() (*Config, error) {
 	return cfg, nil
 }
 
-// validateProductionSecrets fails closed in production when TWO_FACTOR_ENCRYPTION_KEY,
-// TWO_FACTOR_TEMP_TOKEN_SECRET, or HASH_SALT is missing or empty, and when
-// TWO_FACTOR_ENCRYPTION_KEY is not a valid base64-encoded 32-byte AES-256 key.
-// Non-production processes (development, tests) are not blocked; tests inject
-// their own values and there is no fallback in the production code paths.
+// validateProductionSecrets fails closed in production when any required secret
+// is missing or empty, still holds a .env.example placeholder, or is too weak to
+// be usable: JWT_* secrets must be at least 32 bytes, BANK_DETAILS_ENCRYPTION_KEY
+// exactly 32 bytes, and TWO_FACTOR_ENCRYPTION_KEY valid base64 decoding to 32
+// bytes. Non-production processes (development, tests) are not blocked; tests
+// inject their own values and there is no fallback in the production code paths.
 func validateProductionSecrets() error {
 	if !isProductionEnv() {
 		return nil
 	}
 
+	required := []string{
+		"JWT_ACCESS_SECRET",
+		"JWT_REFRESH_SECRET",
+		"PASSWORD_RESET_SECRET",
+		"TWO_FACTOR_ENCRYPTION_KEY",
+		"TWO_FACTOR_TEMP_TOKEN_SECRET",
+		"HASH_SALT",
+		"BANK_DETAILS_ENCRYPTION_KEY",
+	}
+
 	var missing []string
-	for _, key := range []string{"TWO_FACTOR_ENCRYPTION_KEY", "TWO_FACTOR_TEMP_TOKEN_SECRET", "HASH_SALT"} {
-		if strings.TrimSpace(os.Getenv(key)) == "" {
+	for _, key := range required {
+		v := strings.TrimSpace(os.Getenv(key))
+		if v == "" {
 			missing = append(missing, key)
+			continue
+		}
+		if strings.HasPrefix(v, "CHANGE_ME") {
+			return fmt.Errorf(
+				"[config] %s still holds the .env.example placeholder value; set a real secret",
+				key,
+			)
 		}
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf(
 			"[config] missing required secrets in production: %s must be set (see .env.production.example)",
 			strings.Join(missing, ", "),
+		)
+	}
+
+	for _, key := range []string{"JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET", "PASSWORD_RESET_SECRET"} {
+		if len(strings.TrimSpace(os.Getenv(key))) < 32 {
+			return fmt.Errorf(
+				"[config] %s must be at least 32 bytes in production (generate with: openssl rand -hex 48)",
+				key,
+			)
+		}
+	}
+
+	if len(os.Getenv("BANK_DETAILS_ENCRYPTION_KEY")) != 32 {
+		return fmt.Errorf(
+			"[config] BANK_DETAILS_ENCRYPTION_KEY must be exactly 32 bytes in production (generate with: openssl rand -base64 24)",
 		)
 	}
 
@@ -288,6 +322,19 @@ func getIntWithDefault(key string, fallback int) int {
 		return fallback
 	}
 	return viper.GetInt(key)
+}
+
+// optionalInt64 returns nil when the key is absent from BOTH the environment
+// and the .env file, and a pointer to the declared value otherwise. It lets a
+// deliberate 0 be told apart from "not configured" (PAY-103), following the same
+// IsSet-vs-SetDefault rule getIntWithDefault documents: an operator-set 0 is
+// honoured, an unset key stays nil so the fee path can apply its own default.
+func optionalInt64(key string) *int64 {
+	if !viper.IsSet(key) {
+		return nil
+	}
+	v := viper.GetInt64(key)
+	return &v
 }
 
 // LogKYCShadowModeAssertion prints the Go shadow-mode value next to the Python

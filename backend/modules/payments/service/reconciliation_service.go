@@ -2,6 +2,7 @@ package service
 
 import (
 	"log"
+	paymentsdto "techguild-backend/modules/payments/dto"
 	paymentsrepo "techguild-backend/modules/payments/repository"
 
 	"techguild-backend/config"
@@ -10,9 +11,20 @@ import (
 	"github.com/razorpay/razorpay-go"
 )
 
+// reconciliationBatchSize is how many stale payments one pass inspects. Kept
+// small so a large pending table cannot slow or OOM the background job.
+const reconciliationBatchSize = 200
+
+// paymentCapturer is the single MilestoneFundingService method reconciliation
+// needs. Narrowed to an interface so the job is testable without a live
+// provider and full DB fixture.
+type paymentCapturer interface {
+	MarkPaymentCaptured(orderID, paymentID string) (*paymentsdto.FundMilestoneResponse, error)
+}
+
 type ReconciliationService struct {
 	paymentRepo paymentsrepo.PaymentRepository
-	fundingSvc  *MilestoneFundingService
+	fundingSvc  paymentCapturer
 	rzpClient   *razorpay.Client
 }
 
@@ -43,8 +55,8 @@ func NewReconciliationService(cfg *config.Config, fundingSvc *MilestoneFundingSe
 func (s *ReconciliationService) ReconcilePendingPayments() {
 	log.Println("[Reconciliation] Starting pending payments check...")
 
-	// 10 minute se purane pending/failed payments fetch karo
-	payments, err := s.paymentRepo.ListPendingOlderThan(10)
+	// 10 minute se purane pending/failed payments fetch karo (bounded batch)
+	payments, err := s.paymentRepo.ListPendingOlderThan(10, reconciliationBatchSize)
 	if err != nil {
 		log.Printf("[Reconciliation] Error fetching pending payments: %v", err)
 		return
@@ -84,34 +96,65 @@ func (s *ReconciliationService) reconcileSinglePayment(p models.Payment) {
 		return
 	}
 
-	if status == "paid" {
-		// 3. Payments list nikal kar Payment ID extract karo.
-		// Har assertion comma-ok hai: malformed Razorpay response se background
-		// goroutine panic nahi hona chahiye.
-		paymentsList, ok := orderData["payments"].([]interface{})
-		if ok && len(paymentsList) > 0 {
-			paymentData, ok := paymentsList[0].(map[string]interface{})
-			if !ok {
-				log.Printf("[Reconciliation] Order %s payments[0] is malformed. Skipping.", *p.ProviderOrderID)
-				return
-			}
-			paymentID, ok := paymentData["id"].(string)
-			if !ok || paymentID == "" {
-				log.Printf("[Reconciliation] Order %s is paid but payments[0].id is missing. Skipping.", *p.ProviderOrderID)
-				return
-			}
-
-			// 4. Call Funding Service to mark it as captured
-			_, err := s.fundingSvc.MarkPaymentCaptured(*p.ProviderOrderID, paymentID)
-			if err != nil {
-				log.Printf("[Reconciliation] Failed to auto-repair payment %s: %v", p.ID, err)
-			} else {
-				log.Printf("[Reconciliation] ✅ Auto-repaired payment %s (Order: %s)", p.ID, *p.ProviderOrderID)
-			}
-		} else {
-			log.Printf("[Reconciliation] Order %s is paid but no payment ID found.", *p.ProviderOrderID)
-		}
-	} else {
+	if status != "paid" {
 		log.Printf("[Reconciliation] Order %s is not paid (Status: %s). Skipping.", *p.ProviderOrderID, status)
+		return
 	}
+
+	// 3. Payment ID nikal kar reconcile karo. Razorpay Order.Fetch returns the
+	// order object ONLY — it does not embed a "payments" array, so the payments
+	// must be fetched separately through the Payment API (order_id filter).
+	// PAY-101: reading orderData["payments"] always failed the assertion and
+	// MarkPaymentCaptured was never reached, so paid orders stayed pending.
+	paymentsData, err := s.rzpClient.Payment.All(
+		map[string]interface{}{"order_id": *p.ProviderOrderID}, nil,
+	)
+	if err != nil {
+		// Keep the pre-existing failure path: a failed payments fetch logs and
+		// skips this payment, leaving its state untouched.
+		log.Printf("[Reconciliation] Failed to fetch payments for order %s: %v", *p.ProviderOrderID, err)
+		return
+	}
+
+	paymentID := firstCapturedPaymentID(paymentsData["items"])
+	if paymentID == "" {
+		log.Printf("[Reconciliation] Order %s is paid but no payment ID found.", *p.ProviderOrderID)
+		return
+	}
+
+	// 4. Call Funding Service to mark it as captured
+	if _, err := s.fundingSvc.MarkPaymentCaptured(*p.ProviderOrderID, paymentID); err != nil {
+		log.Printf("[Reconciliation] Failed to auto-repair payment %s: %v", p.ID, err)
+	} else {
+		log.Printf("[Reconciliation] ✅ Auto-repaired payment %s (Order: %s)", p.ID, *p.ProviderOrderID)
+	}
+}
+
+// firstCapturedPaymentID picks the payment id from a Razorpay Payment.All
+// "items" collection: the first captured entry, else the first usable id.
+// Every assertion is comma-ok so a malformed response cannot panic the job.
+func firstCapturedPaymentID(raw interface{}) string {
+	items, ok := raw.([]interface{})
+	if !ok {
+		return ""
+	}
+
+	first := ""
+	for _, entry := range items {
+		item, ok := entry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		id, _ := item["id"].(string)
+		if id == "" {
+			continue
+		}
+		if first == "" {
+			first = id
+		}
+		if st, _ := item["status"].(string); st == "captured" {
+			return id
+		}
+	}
+	return first
 }

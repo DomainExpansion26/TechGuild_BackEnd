@@ -82,6 +82,12 @@ func (s *PayoutMethodService) AddPayoutMethod(userIDStr string, req walletdto.Ad
 		method.MaskedAccount = &result.MaskedAccount
 	}
 
+	// PAY-102: keep the provider's failure reason so a rejected destination can
+	// be diagnosed without re-querying the provider.
+	if result.FailureReason != "" {
+		method.FailureReason = &result.FailureReason
+	}
+
 	// Keep the beneficiary contact + raw provider status so an orphaned contact
 	// or a stuck pending_verification row can be diagnosed later.
 	if meta, err := json.Marshal(map[string]string{

@@ -75,6 +75,8 @@ func newTwoFactorTestEnv(t *testing.T) *twoFactorTestEnv {
 	// SEC-001: tests inject explicit test secrets; production code has no
 	// fallback key.
 	t.Setenv("TWO_FACTOR_TEMP_TOKEN_SECRET", "unit-test-temp-token-secret")
+	t.Setenv("JWT_ACCESS_SECRET", "unit-test-jwt-secret-0123456789abcdef0123456789abcdef")
+	t.Setenv("JWT_REFRESH_SECRET", "unit-test-jwt-secret-0123456789abcdef0123456789abcdef")
 
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", uuid.NewString())
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})

@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"techguild-backend/database/postgres"
 	"techguild-backend/models"
@@ -25,7 +26,7 @@ type TaskManagementRepository interface {
 	UpdateMilestoneStatus(milestoneID uuid.UUID, status models.MilestoneStatus, approvedAt *time.Time) error
 	LogMilestoneApproval(log *models.MilestoneApprovalLog) error
 	UpdateQuestStatus(questID uuid.UUID, status models.QuestStatus) error
-	CreateQuestReview(review *models.QuestReview) error
+	UpsertQuestReview(review *models.QuestReview) error
 	CreateActivity(activity *models.QuestActivity) error
 	GetActivitiesByQuestID(questID uuid.UUID, since *time.Time, limit, offset int) ([]models.QuestActivity, int64, error)
 	GetRecentActivities(questID uuid.UUID, limit int) ([]models.QuestActivity, error)
@@ -164,8 +165,15 @@ func (r *taskManagementRepository) UpdateQuestStatus(questID uuid.UUID, status m
 	return r.db.Model(&models.Quest{}).Where("id = ?", questID).Update("status", status).Error
 }
 
-func (r *taskManagementRepository) CreateQuestReview(review *models.QuestReview) error {
-	return r.db.Create(review).Error
+// UpsertQuestReview stores the client's review for a quest. A quest keeps ONE
+// review: re-approving after a cancellation refreshes the existing row instead
+// of inserting a second one (QUEST-101 — quest_id is unique, so a plain insert
+// would abort the whole approve transaction on a re-approve).
+func (r *taskManagementRepository) UpsertQuestReview(review *models.QuestReview) error {
+	return r.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "quest_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"client_id", "rating", "feedback", "created_at"}),
+	}).Create(review).Error
 }
 
 func (r *taskManagementRepository) CreateActivity(activity *models.QuestActivity) error {
@@ -371,18 +379,22 @@ func (r *taskManagementRepository) GetQuestByID(questID uuid.UUID) (*models.Ques
 	return &quest, nil
 }
 
-// VerifyQuestFullySettled fails unless every milestone of the quest is released AND
-// its money has actually moved (MilestonePayment released + EscrowTransaction released).
-// COALESCE makes a missing payment/escrow row count as unsettled instead of NULL-comparing
-// to false. Kept as one query here so the TMD service needs no money-repository wiring.
+// VerifyQuestFullySettled fails unless every RELEASED milestone of the quest has
+// its money actually moved (MilestonePayment released + EscrowTransaction
+// released). Refunded/cancelled milestones are terminal and must not block the
+// others (PAY-004). The joins keep only the LIVE attempt (status <> failed) so a
+// stale failed funding retry no longer counts as unsettled. COALESCE makes a
+// missing payment/escrow row count as unsettled instead of NULL-comparing to
+// false. Kept as one query here so the TMD service needs no money-repository
+// wiring.
 func (r *taskManagementRepository) VerifyQuestFullySettled(questID uuid.UUID) error {
 	var unsettled int64
 	err := r.db.Model(&models.QuestMilestone{}).
-		Joins("LEFT JOIN milestone_payments mp ON mp.quest_milestone_id = quest_milestones.id").
-		Joins("LEFT JOIN escrow_transactions e ON e.quest_milestone_id = quest_milestones.id").
+		Joins("LEFT JOIN milestone_payments mp ON mp.quest_milestone_id = quest_milestones.id AND mp.status <> ?", models.MilestonePaymentFailed).
+		Joins("LEFT JOIN escrow_transactions e ON e.quest_milestone_id = quest_milestones.id AND e.status <> ?", models.EscrowStatusFailed).
 		Where("quest_milestones.quest_id = ?", questID).
-		Where("quest_milestones.status <> ? OR COALESCE(mp.status, '') <> ? OR COALESCE(e.status, '') <> ?",
-			models.MilestoneStatusReleased,
+		Where("quest_milestones.status = ?", models.MilestoneStatusReleased).
+		Where("COALESCE(mp.status, '') <> ? OR COALESCE(e.status, '') <> ?",
 			models.MilestonePaymentReleased,
 			models.EscrowStatusReleased,
 		).

@@ -65,13 +65,19 @@ func runKYCRouterTick(ctx context.Context, verificationService *kycsvc.Verificat
 	default:
 	}
 
-	routed, approved, rejected, manual, err := verificationService.RouteMLCompleted(batchSize)
+	routed, approved, rejected, manual, outcomes, err := verificationService.RouteMLCompleted(batchSize)
 	if err != nil {
 		log.Printf("[KYC Router] batch error: %v", err)
 		return
 	}
-	if routed > 0 {
-		log.Printf("[KYC Router] batch routed=%d approved=%d rejected=%d manual=%d",
-			routed, approved, rejected, manual)
+	failed := 0
+	for _, o := range outcomes {
+		if o.Err != nil {
+			failed++
+		}
+	}
+	if routed > 0 || failed > 0 {
+		log.Printf("[KYC Router] batch routed=%d approved=%d rejected=%d manual=%d failed=%d",
+			routed, approved, rejected, manual, failed)
 	}
 }
