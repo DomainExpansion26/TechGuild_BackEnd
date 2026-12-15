@@ -61,7 +61,7 @@ func ListFreelancerActiveQuestsHandler(ctx context.Context, input *taskmanagemen
 	if err != nil {
 		return nil, huma.Error401Unauthorized("user is not authenticated")
 	}
-	res, err := defaultFreelancerTMDController.service.ListActiveQuests(userID, input.Status, input.Sort)
+	res, err := defaultFreelancerTMDController.service.ListActiveQuests(userID, input.Status, input.Sort, input.Page, input.Limit)
 	if err != nil {
 		return nil, mapFreelancerTMDError(err)
 	}
@@ -131,7 +131,7 @@ func ListFreelancerExportedPackagesHandler(ctx context.Context, input *taskmanag
 	if err != nil {
 		return nil, huma.Error401Unauthorized("user is not authenticated")
 	}
-	res, err := defaultFreelancerTMDController.service.ListExportedPackages(userID, input.Status)
+	res, err := defaultFreelancerTMDController.service.ListExportedPackages(userID, input.Status, input.Page, input.Limit)
 	if err != nil {
 		return nil, mapFreelancerTMDError(err)
 	}

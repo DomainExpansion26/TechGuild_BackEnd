@@ -24,6 +24,11 @@ func NewClient(keyID, keySecret string) (*Client, error) {
 	}
 
 	sdk := razorpay.NewClient(keyID, keySecret)
+
+	// Set timeout for all Razorpay SDK HTTP requests
+	// if the request is not completed within 30 seconds then it will timeout
+	sdk.SetTimeout(30)
+
 	return &Client{
 		sdk:       sdk,
 		keyID:     keyID,

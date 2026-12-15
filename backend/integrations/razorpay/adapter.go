@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"techguild-backend/apperrors"
 	paymentprovider "techguild-backend/integrations/paymentprovider"
 	"time"
@@ -34,6 +35,9 @@ type Adapter struct {
 	// always uses https://api.razorpay.com/v1 with a 30s client timeout.
 	baseURL string
 	timeout time.Duration
+
+	httpClient     *http.Client
+	httpClientOnce sync.Once
 }
 
 // NewAdapter — payments + refunds only (no RazorpayX account number).
@@ -68,6 +72,26 @@ func (a *Adapter) clientTimeout() time.Duration {
 		return a.timeout
 	}
 	return 30 * time.Second
+}
+
+func (a *Adapter) shareHTTPClient() *http.Client {
+	// it ensures that the client would be initialized once
+	a.httpClientOnce.Do(func() {
+		// clone preserve the existing transport configuration
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+
+		transport.MaxIdleConns = 100
+		transport.MaxIdleConnsPerHost = 10
+		transport.IdleConnTimeout = 90 * time.Second
+		transport.TLSHandshakeTimeout = 10 * time.Second
+
+		a.httpClient = &http.Client{
+			Transport: transport,
+			Timeout:   a.clientTimeout(),
+		}
+	})
+
+	return a.httpClient
 }
 
 // ============================================================
@@ -486,8 +510,7 @@ func (a *Adapter) razorpayXPost(
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: a.clientTimeout()}
-	resp, err := client.Do(req)
+	resp, err := a.shareHTTPClient().Do(req)
 	if err != nil {
 		// The request may have been accepted before the connection died: the
 		// outcome is unknown, never a definite failure.
@@ -552,8 +575,7 @@ func (a *Adapter) razorpayXGet(path string, query map[string]string) (map[string
 	}
 	req.SetBasicAuth(a.client.KeyID(), a.client.KeySecret())
 
-	client := &http.Client{Timeout: a.clientTimeout()}
-	resp, err := client.Do(req)
+	resp, err := a.shareHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("razorpayx lookup transport error: %w", err)
 	}

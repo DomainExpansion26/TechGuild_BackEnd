@@ -1,8 +1,10 @@
 package mailer
 
 import (
+	"crypto/tls"
 	"fmt"
 	"html"
+	"net"
 	"net/smtp"
 	"net/url"
 	"strings"
@@ -49,7 +51,87 @@ func sendEmail(cfg *config.Config, toEmail, subject, htmlBody string) error {
 
 	message := []byte(headers + htmlBody)
 
-	return smtp.SendMail(host+":"+port, auth, from, []string{toEmail}, message)
+	// return smtp.SendMail(host+":"+port, auth, from, []string{toEmail}, message)
+	const smtpTimeout = 10 * time.Second
+
+	address := net.JoinHostPort(host, port)
+
+	// establish TCP connection to TCP with a dial timeout
+	conn, err := net.DialTimeout("tcp", address, smtpTimeout)
+	if err != nil {
+		return fmt.Errorf("Failed to connect to SMTP server: %w", err)
+	}
+	defer conn.Close()
+
+	// set deadline for SMTP operations and TLS connection
+	if err := conn.SetDeadline(time.Now().Add(smtpTimeout)); err != nil {
+		return fmt.Errorf("Failed to set timeout deadline : %w", err)
+	}
+
+	// create SMTP client using the established connection
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		return fmt.Errorf("Failed to create SMTP client: %w", err)
+	}
+	defer client.Close()
+
+	// upgrade connection to tls using starttls
+	// 1. Initially established TCP connection
+	// 2. SMTP server confirms that it support STARTTLS
+	// 3. Connection TLS upgrades into encryption
+	if ok, _ := client.Extension("STARTTLS"); !ok {
+		return fmt.Errorf("SMTP server does not support STARTTLS")
+	}
+
+	// ServerName used for the verification of the TLS certificate
+	tlsConfig := &tls.Config{
+		ServerName: host,
+	}
+
+	if err := client.StartTLS(tlsConfig); err != nil {
+		return fmt.Errorf("SMTP TLS handshake failed : %w", err)
+	}
+
+	// set a fresh deadline for authentication and sending
+	if err := conn.SetDeadline(time.Now().Add(smtpTimeout)); err != nil {
+		return fmt.Errorf("Failed to set SMTP deadline : %w", err)
+	}
+
+	// authenticate with smpt
+	if err := client.Auth(auth); err != nil {
+		return fmt.Errorf("SMTP authentication failed : %w", err)
+	}
+
+	// sender and receipient
+	if err := client.Mail(from); err != nil {
+		return fmt.Errorf("SMTP mail command failed : %w", err)
+	}
+
+	if err := client.Rcpt(toEmail); err != nil {
+		return fmt.Errorf("SMTP sender command failed : %w", err)
+	}
+
+	// start email data transmission
+	writer, err := client.Data()
+	if err != nil {
+		return fmt.Errorf("SMTP data command failed : %w", err)
+	}
+
+	if _, err := writer.Write(message); err != nil {
+		_ = writer.Close()
+		return fmt.Errorf("Failed to write email : %w", err)
+	}
+
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("Failed to send email : %w", err)
+	}
+
+	// gracefully close smtp session
+	if err := client.Quit(); err != nil {
+		return fmt.Errorf("Failed to quit SMTP : %w", err)
+	}
+
+	return nil
 }
 
 func SendVerificationEmail(cfg *config.Config, toEmail string, token string) error {

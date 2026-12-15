@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"techguild-backend/apperrors"
 	"time"
 
@@ -17,17 +18,30 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 )
 
+var (
+	cloudinaryClient *cloudinary.Cloudinary
+	cloudinaryOnce   sync.Once
+	cloudinaryErr    error
+)
+
+const cloudinaryTimeout = 30 * time.Second
+
 // getCloudinaryClient returns a configured Cloudinary client
 func getCloudinaryClient() (*cloudinary.Cloudinary, error) {
-	cloudName := os.Getenv("CLOUDINARY_CLOUD_NAME")
-	apiKey := os.Getenv("CLOUDINARY_API_KEY")
-	apiSecret := os.Getenv("CLOUDINARY_API_SECRET")
+	cloudinaryOnce.Do(func() {
+		cloudName := os.Getenv("CLOUDINARY_CLOUD_NAME")
+		apiKey := os.Getenv("CLOUDINARY_API_KEY")
+		apiSecret := os.Getenv("CLOUDINARY_API_SECRET")
 
-	if cloudName == "" || apiKey == "" || apiSecret == "" {
-		return nil, errors.New("cloudinary credentials are not set in the environment")
-	}
+		if cloudName == "" || apiKey == "" || apiSecret == "" {
+			cloudinaryErr = errors.New("cloudinary credentials are not set in the environment")
+			return
+		}
 
-	return cloudinary.NewFromParams(cloudName, apiKey, apiSecret)
+		cloudinaryClient, cloudinaryErr = cloudinary.NewFromParams(cloudName, apiKey, apiSecret)
+	})
+
+	return cloudinaryClient, cloudinaryErr
 }
 
 // UploadPDFToCloudinary uploads a multipart file to Cloudinary as a raw file and returns the secure URL
@@ -45,7 +59,9 @@ func UploadPDFToCloudinary(file multipart.File, filename string) (string, error)
 		return "", err
 	}
 
-	ctx := context.Background()
+	// ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
 
 	resp, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{
 		PublicID:     filename,
@@ -79,7 +95,9 @@ func UploadImageToCloudinary(file multipart.File, filename string) (string, erro
 		return "", err
 	}
 
-	ctx := context.Background()
+	// ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
 
 	resp, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{
 		PublicID: filename,
@@ -102,7 +120,9 @@ func DeleteFromCloudinary(publicID string, resourceType string) error {
 		return err
 	}
 
-	ctx := context.Background()
+	// ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
 
 	_, err = cld.Upload.Destroy(ctx, uploader.DestroyParams{
 		PublicID:     publicID,
@@ -120,7 +140,9 @@ func UploadJSONToCloudinary(data []byte, filename string) (string, error) {
 		return "", err
 	}
 
-	ctx := context.Background()
+	// ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
 
 	reader := bytes.NewReader(data)
 
@@ -147,7 +169,9 @@ func UploadVerificationDocument(file multipart.File, filename string) (string, s
 		return "", "", err
 	}
 
-	ctx := context.Background()
+	// ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
 
 	resp, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{
 		PublicID: filename,
@@ -180,7 +204,10 @@ func UploadDeliverableToCloudinary(file multipart.File, filename string) (string
 		return "", err
 	}
 
-	ctx := context.Background()
+	// ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
+
 	publicID := fmt.Sprintf("%d_%s", time.Now().UnixNano(), filename)
 
 	resp, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{

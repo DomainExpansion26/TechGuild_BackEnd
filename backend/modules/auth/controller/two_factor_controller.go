@@ -54,7 +54,12 @@ func VerifySetup2FAHandler(ctx context.Context, input *authdto.VerifySetup2FAInp
 // ---------- VerifyLogin ----------
 
 func VerifyLogin2FAHandler(ctx context.Context, input *authdto.VerifyLogin2FAInput) (*authdto.VerifyLogin2FAOutput, error) {
-	res, refreshToken, err := authsvc.NewTwoFactorService().VerifyLogin(ctx, input.Body.TemporaryToken, input.Body.Code, input.UserAgent, utils.GetClientIP(input.ForwardedFor), input.UserAgent)
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client IP unavailable")
+	}
+
+	res, refreshToken, err := authsvc.NewTwoFactorService().VerifyLogin(ctx, input.Body.TemporaryToken, input.Body.Code, input.UserAgent, ip, input.UserAgent)
 	if err != nil {
 		if errors.Is(err, apperrors.ErrRateLimited) ||
 			errors.Is(err, apperrors.ErrTooManyFailedAttempts) {
@@ -86,12 +91,17 @@ func VerifyLogin2FAHandler(ctx context.Context, input *authdto.VerifyLogin2FAInp
 // ---------- VerifyRecoveryCode ----------
 
 func VerifyRecoveryCodeHandler(ctx context.Context, input *authdto.VerifyRecoveryCodeInput) (*authdto.VerifyRecoveryCodeOutput, error) {
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client IP unavailable")
+	}
+
 	res, refreshToken, err := authsvc.NewTwoFactorService().VerifyRecoveryCode(
 		ctx,
 		input.Body.TemporaryToken,
 		input.Body.Code,
 		input.UserAgent,
-		utils.GetClientIP(input.ForwardedFor),
+		ip,
 		input.UserAgent,
 	)
 	if err != nil {
@@ -131,7 +141,11 @@ func Disable2FAHandler(ctx context.Context, input *authdto.Disable2FAInput) (*au
 		return nil, huma.Error401Unauthorized("invalid user")
 	}
 
-	if err := authsvc.NewTwoFactorService().Disable(userID, input.Body.Password, input.Body.Code); err != nil {
+	if err := authsvc.NewTwoFactorService().Disable(ctx, userID, input.Body.Password, input.Body.Code); err != nil {
+		if errors.Is(err, apperrors.ErrRateLimited) ||
+			errors.Is(err, apperrors.ErrTooManyFailedAttempts) {
+			return nil, huma.Error429TooManyRequests(err.Error())
+		}
 		return nil, huma.Error400BadRequest(err.Error())
 	}
 

@@ -789,10 +789,10 @@ func (s *VerificationService) GetStatus(userID string) (*kycdto.VerificationStat
 	}, nil
 }
 
-func (s *VerificationService) AdminGetQueue() ([]kycdto.AdminVerificationItem, error) {
-	records, err := s.verificationRecordsRepo.GetVerificationQueue()
+func (s *VerificationService) AdminGetQueue(limit, offset int) ([]kycdto.AdminVerificationItem, int64, error) {
+	records, total, err := s.verificationRecordsRepo.GetVerificationQueue(limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	var items []kycdto.AdminVerificationItem
@@ -808,7 +808,7 @@ func (s *VerificationService) AdminGetQueue() ([]kycdto.AdminVerificationItem, e
 		}
 		items = append(items, item)
 	}
-	return items, nil
+	return items, total, nil
 }
 
 func (s *VerificationService) AdminReview(adminID, recordID string, req kycdto.AdminReviewRequest) error {

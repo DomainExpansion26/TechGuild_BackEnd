@@ -7,7 +7,6 @@ import (
 	"math"
 	"mime/multipart"
 	"path"
-	"sort"
 	"strings"
 	"time"
 
@@ -39,12 +38,12 @@ var summaryQuestStatuses = []string{
 // quests where party_id IS NULL AND assigned_freelancer_id = caller.
 type FreelancerTaskManagementService interface {
 	GetSummary(freelancerIDStr, questIDStr string) (*taskmanagementdto.FreelancerTMDSummaryResponse, error)
-	ListActiveQuests(freelancerIDStr, status, sortBy string) (*taskmanagementdto.FreelancerTMDActiveQuestsResponse, error)
+	ListActiveQuests(freelancerIDStr, status, sortBy string, page, limit int) (*taskmanagementdto.FreelancerTMDActiveQuestsResponse, error)
 	GetQuestDashboard(freelancerIDStr, questIDStr string) (*taskmanagementdto.FreelancerTMDDashboardResponse, error)
 	ListActivities(freelancerIDStr string, days, limit int) (*taskmanagementdto.FreelancerTMDActivitiesResponse, error)
 	VerifyDeliverable(freelancerIDStr, milestoneIDStr string, file multipart.File, filename string, size int64) (*taskmanagementdto.FreelancerTMDVerifyResponse, error)
 	ExportPackage(freelancerIDStr, milestoneIDStr string, req taskmanagementdto.FreelancerTMDExportPackageBody) (*taskmanagementdto.FreelancerTMDExportPackageItem, error)
-	ListExportedPackages(freelancerIDStr, status string) (*taskmanagementdto.FreelancerTMDExportedPackagesResponse, error)
+	ListExportedPackages(freelancerIDStr, status string, page, limit int) (*taskmanagementdto.FreelancerTMDExportedPackagesResponse, error)
 	SubmitWork(freelancerIDStr, milestoneIDStr string, req taskmanagementdto.FreelancerTMDSubmitWorkBody) (*taskmanagementdto.FreelancerTMDSubmitWorkResponse, error)
 }
 
@@ -315,29 +314,35 @@ func (s *freelancerTaskManagementService) GetSummary(freelancerIDStr, questIDStr
 
 // ListActiveQuests powers the Multi-Quest Table (My Quest view): a status bucket
 // filter plus ordering over derived fields (end date, priority).
-func (s *freelancerTaskManagementService) ListActiveQuests(freelancerIDStr, status, sortBy string) (*taskmanagementdto.FreelancerTMDActiveQuestsResponse, error) {
+func (s *freelancerTaskManagementService) ListActiveQuests(freelancerIDStr, status, sortBy string, page, limit int) (*taskmanagementdto.FreelancerTMDActiveQuestsResponse, error) {
 	freelancerID, err := parseFreelancerID(freelancerIDStr)
 	if err != nil {
 		return nil, err
 	}
 
-	quests, err := s.repo.ListSoloQuestsByStatus(freelancerID, soloQuestStatuses(status))
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	offset := (page - 1) * limit
+
+	quests, total, err := s.repo.ListSoloQuestsByStatusPaginated(freelancerID, soloQuestStatuses(status), sortBy, limit, offset)
 	if err != nil {
 		return nil, err
 	}
 
-	switch sortBy {
-	case "due_soon":
-		sort.SliceStable(quests, func(i, j int) bool {
-			return questEnd(&quests[i]).Before(questEnd(&quests[j]))
-		})
-	case "priority":
-		sort.SliceStable(quests, func(i, j int) bool {
-			return priorityRank(&quests[i]) > priorityRank(&quests[j])
-		})
+	resp := &taskmanagementdto.FreelancerTMDActiveQuestsResponse{
+		Total:  int(total),
+		Page:   page,
+		Limit:  limit,
+		Quests: make([]taskmanagementdto.FreelancerActiveQuestItem, 0, len(quests)),
 	}
-
-	resp := &taskmanagementdto.FreelancerTMDActiveQuestsResponse{Quests: make([]taskmanagementdto.FreelancerActiveQuestItem, 0, len(quests))}
 	for i := range quests {
 		item, ierr := s.buildQuestItem(&quests[i])
 		if ierr != nil {
@@ -345,7 +350,6 @@ func (s *freelancerTaskManagementService) ListActiveQuests(freelancerIDStr, stat
 		}
 		resp.Quests = append(resp.Quests, item)
 	}
-	resp.Total = len(resp.Quests)
 	return resp, nil
 }
 
@@ -554,7 +558,7 @@ func (s *freelancerTaskManagementService) ExportPackage(freelancerIDStr, milesto
 	return &item, nil
 }
 
-func (s *freelancerTaskManagementService) ListExportedPackages(freelancerIDStr, status string) (*taskmanagementdto.FreelancerTMDExportedPackagesResponse, error) {
+func (s *freelancerTaskManagementService) ListExportedPackages(freelancerIDStr, status string, page, limit int) (*taskmanagementdto.FreelancerTMDExportedPackagesResponse, error) {
 	freelancerID, err := parseFreelancerID(freelancerIDStr)
 	if err != nil {
 		return nil, err
@@ -563,10 +567,24 @@ func (s *freelancerTaskManagementService) ListExportedPackages(freelancerIDStr, 
 		status = "all"
 	}
 
+	if page < 1 {
+		page = 1
+	}
+
+	if limit < 1 {
+		limit = 20
+	}
+
+	if limit > 100 {
+		limit = 100
+	}
+
+	offset := (page - 1) * limit
+
 	if err := s.repo.ExpireOverduePackages(freelancerID, time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	pkgs, err := s.repo.ListExportPackages(freelancerID, status)
+	pkgs, total, err := s.repo.ListExportPackagesPaginated(freelancerID, status, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +593,12 @@ func (s *freelancerTaskManagementService) ListExportedPackages(freelancerIDStr, 
 	for i := range pkgs {
 		items = append(items, s.packageItem(&pkgs[i]))
 	}
-	return &taskmanagementdto.FreelancerTMDExportedPackagesResponse{Packages: items}, nil
+	return &taskmanagementdto.FreelancerTMDExportedPackagesResponse{
+		Packages: items,
+		Total:    int(total),
+		Page:     page,
+		Limit:    limit,
+	}, nil
 }
 
 // submissionTargetStatus resolves the milestone state a work submission lands in.
