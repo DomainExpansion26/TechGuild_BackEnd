@@ -27,6 +27,9 @@ type ActivityRow struct {
 // team quests can never leak into the solo surface.
 type FreelancerTaskManagementRepository interface {
 	ListSoloQuestsByStatus(freelancerID uuid.UUID, statuses []string) ([]models.Quest, error)
+
+	ListSoloQuestsByStatusPaginated(freelancerID uuid.UUID, statuses []string, sortBy string, limit, offset int) ([]models.Quest, int64, error)
+
 	GetSoloQuest(freelancerID, questID uuid.UUID) (*models.Quest, error)
 	GetSoloMilestone(freelancerID, milestoneID uuid.UUID) (*models.QuestMilestone, *models.Quest, error)
 	ClientVerified(userID uuid.UUID) (bool, error)
@@ -37,6 +40,9 @@ type FreelancerTaskManagementRepository interface {
 	CreateExportPackage(p *models.MilestoneExportPackage) error
 	GetExportPackage(id uuid.UUID) (*models.MilestoneExportPackage, error)
 	ListExportPackages(freelancerID uuid.UUID, status string) ([]models.MilestoneExportPackage, error)
+
+	ListExportPackagesPaginated(freelancerID uuid.UUID, status string, limit, offset int) ([]models.MilestoneExportPackage, int64, error)
+
 	ExpireOverduePackages(freelancerID uuid.UUID, now time.Time) error
 	UpdatePackageStatus(id uuid.UUID, status string) error
 
@@ -83,6 +89,60 @@ func (r *freelancerTaskManagementRepository) ListSoloQuestsByStatus(freelancerID
 	}
 	err := q.Order("created_at DESC").Find(&quests).Error
 	return quests, err
+}
+
+func (r *freelancerTaskManagementRepository) ListSoloQuestsByStatusPaginated(freelancerID uuid.UUID, statuses []string, sortBy string, limit, offset int) ([]models.Quest, int64, error) {
+	baseQuery := r.db.Model(&models.Quest{}).
+		Where("assigned_freelancer_id = ? AND party_id IS NULL", freelancerID)
+
+	if len(statuses) > 0 {
+		baseQuery = baseQuery.Where("status IN ?", statuses)
+	}
+
+	var total int64
+	if err := baseQuery.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	q := r.db.
+		Preload("Client").
+		Preload("Milestones", func(db *gorm.DB) *gorm.DB {
+			return db.Order("order_index ASC")
+		}).
+		Preload("Milestones.Tasks").
+		Where("assigned_freelancer_id = ? AND party_id IS NULL", freelancerID)
+
+	if len(statuses) > 0 {
+		q = q.Where("status IN ?", statuses)
+	}
+
+	switch sortBy {
+	case "due_soon":
+		q = q.Order(
+			"COALESCE(published_at, created_at) + (timeline_days * INTERVAL '1 day') ASC",
+		).Order("id ASC")
+
+	case "priority":
+		q = q.Order(`
+            CASE quest_type
+                WHEN 'emergency' THEN 0
+                WHEN 'long_term' THEN 2
+                ELSE 1
+            END ASC
+        `).Order("created_at DESC").Order("id DESC")
+
+	default:
+		q = q.Order("created_at DESC").Order("id DESC")
+	}
+
+	var quests []models.Quest
+
+	err := q.Limit(limit).Offset(offset).Find(&quests).Error
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return quests, total, nil
 }
 
 func (r *freelancerTaskManagementRepository) GetSoloQuest(freelancerID, questID uuid.UUID) (*models.Quest, error) {
@@ -190,6 +250,41 @@ func (r *freelancerTaskManagementRepository) ListExportPackages(freelancerID uui
 	var out []models.MilestoneExportPackage
 	err := q.Order("created_at DESC").Find(&out).Error
 	return out, err
+}
+
+func (r *freelancerTaskManagementRepository) ListExportPackagesPaginated(freelancerID uuid.UUID, status string, limit, offset int) ([]models.MilestoneExportPackage, int64, error) {
+	baseQuery := r.db.Model(&models.MilestoneExportPackage{}).
+		Where("freelancer_id = ?", freelancerID)
+
+	if status != "" && status != "all" {
+		baseQuery = baseQuery.Where("status = ?", status)
+	}
+
+	var total int64
+	if err := baseQuery.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	q := r.db.Where("freelancer_id = ?", freelancerID)
+
+	if status != "" && status != "all" {
+		q = q.Where("status = ?", status)
+	}
+
+	var packages []models.MilestoneExportPackage
+
+	err := q.
+		Order("created_at DESC").
+		Order("id DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&packages).Error
+
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return packages, total, nil
 }
 
 func (r *freelancerTaskManagementRepository) ExpireOverduePackages(freelancerID uuid.UUID, now time.Time) error {

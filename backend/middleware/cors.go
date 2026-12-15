@@ -35,7 +35,7 @@ func CORS(cfg *config.Config) gin.HandlerFunc {
 	return cors.New(cors.Config{
 		AllowOrigins: origins,
 		AllowOriginFunc: func(origin string) bool {
-			return vercelPreviewRegex.MatchString(origin)
+			return !config.IsProductionEnv() && vercelPreviewRegex.MatchString(origin)
 		},
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},

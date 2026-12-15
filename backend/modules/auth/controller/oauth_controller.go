@@ -247,7 +247,11 @@ func (c *OAuthController) GoogleCallbackHandler(ctx context.Context, input *auth
 
 	oauthService := authsvc.NewOAuthService(postgres.RedisDB)
 
-	ip := utils.GetClientIP(input.ForwardedFor)
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return errorRedirect("client_ip_unavailable")
+	}
+
 	result, refreshToken, err := oauthService.GoogleLogin(authdto.GoogleLoginRequest{
 		GoogleID: googleUser.ID,
 		Email:    googleUser.Email,
@@ -459,7 +463,11 @@ func (c *OAuthController) GitHubCallbackHandler(ctx context.Context, input *auth
 
 	oauthService := authsvc.NewOAuthService(postgres.RedisDB)
 
-	ip := utils.GetClientIP(input.ForwardedFor)
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return errorRedirect("client_ip_unavailable")
+	}
+
 	result, refreshToken, err := oauthService.GitHubLogin(authdto.GitHubLoginRequest{
 		GitHubID: strconv.FormatInt(githubUser.ID, 10),
 		Email:    githubUser.Email,

@@ -56,6 +56,8 @@ type QuestRepository interface {
 	ToggleSavedQuest(userID, questID uuid.UUID) (bool, error)
 	SavedQuestIDs(userID uuid.UUID, questIDs []uuid.UUID) (map[uuid.UUID]bool, error)
 	ListSavedQuests(userID uuid.UUID) ([]models.Quest, error)
+	ListSavedQuestsPaginated(userID uuid.UUID, limit int, offset int) ([]models.Quest, int64, error)
+
 	IncrementQuestViews(questID uuid.UUID) error
 	CountApplicantsByQuestIDs(questIDs []uuid.UUID) (map[uuid.UUID]int64, error)
 	// GetUserSkillNames returns the caller's profile skills, falling back to the
@@ -483,6 +485,45 @@ func (r *questRepository) ListSavedQuests(userID uuid.UUID) ([]models.Quest, err
 		Order("created_at DESC").
 		Find(&quests).Error
 	return quests, err
+}
+
+func (r *questRepository) ListSavedQuestsPaginated(
+	userID uuid.UUID,
+	limit int,
+	offset int,
+) ([]models.Quest, int64, error) {
+
+	var quests []models.Quest
+	var total int64
+
+	// Count total saved quests
+	if err := r.db.Model(&models.SavedQuest{}).
+		Where("user_id = ?", userID).
+		Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	// Fetch paginated saved quests
+	// - Count() count total bookmarks count
+	// - JOIN connect bookmark and quest records
+	// - saved_quests.created_at DESC newest bookmark first
+	// - saved_quests.id DESC stable secondary ordering
+	// - Existing preloads preserve
+	err := r.db.Model(&models.Quest{}).
+		Joins("JOIN saved_quests ON saved_quests.quest_id = quests.id").
+		Where("saved_quests.user_id = ?", userID).
+		Preload("Client").
+		Preload("Skills").
+		Preload("Milestones", func(db *gorm.DB) *gorm.DB {
+			return db.Order("order_index ASC")
+		}).
+		Order("saved_quests.created_at DESC").
+		Order("saved_quests.id DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&quests).Error
+
+	return quests, total, err
 }
 
 // IncrementQuestViews bumps the counter without touching updated_at.

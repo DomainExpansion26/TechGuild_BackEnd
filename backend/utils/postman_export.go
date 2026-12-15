@@ -193,7 +193,7 @@ func (t *folderTree) addPath(path string, item *huma.PathItem) error {
 		parent, subfolder := splitTag(op.Tags)
 		l1 := t.l1For(parent)
 
-		request, err := requestItem(path, item, op, pathParams)
+		request, err := requestItem(path, op, pathParams)
 		if err != nil {
 			return err
 		}
@@ -275,7 +275,7 @@ func (l2 *l2Folder) item() postmanItem {
 
 // -------- request item --------
 
-func requestItem(path string, item *huma.PathItem, op *huma.Operation, pathParams map[string]*huma.Param) (postmanItem, error) {
+func requestItem(path string, op *huma.Operation, pathParams map[string]*huma.Param) (postmanItem, error) {
 	name := op.Summary
 	if name == "" {
 		name = op.OperationID

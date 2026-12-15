@@ -86,7 +86,8 @@ type AdminVerificationItem struct {
 }
 
 type AdminVerificationListResponse struct {
-	Items []AdminVerificationItem `json:"items"`
+	Items      []AdminVerificationItem `json:"items"`
+	Pagination QueuePaginationMeta     `json:"pagination"`
 }
 
 // ==========================================
@@ -137,7 +138,10 @@ type AdminReviewInput struct {
 }
 type AdminReviewOutput struct{ Body VerificationMessageResponse }
 
-type GetAdminPendingListInput struct{}
+type GetAdminPendingListInput struct {
+	Page  int `query:"page" default:"1" minimum:"1"`
+	Limit int `query:"limit" default:"20" minimum:"1" maximum:"100"`
+}
 type GetAdminPendingListOutput struct{ Body AdminVerificationListResponse }
 
 // ==========================================

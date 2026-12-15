@@ -37,6 +37,8 @@ type ApplyQuestOutput struct {
 type ListApplicationsInput struct {
 	ID     string `path:"id" format:"uuid" doc:"Quest UUID"`
 	Status string `query:"status" maxLength:"50" doc:"Filter by status (pending, accepted, rejected, withdrawn)"`
+	Page   int    `query:"page" default:"1" minimum:"1"`
+	Limit  int    `query:"limit" default:"20" minimum:"1" maximum:"100"`
 }
 
 type ApplicationItem struct {
@@ -58,6 +60,8 @@ type ApplicationItem struct {
 type ListApplicationsResponse struct {
 	Applications []ApplicationItem `json:"applications"`
 	Total        int               `json:"total"`
+	Page         int               `json:"page"`
+	Limit        int               `json:"limit"`
 }
 
 type ListApplicationsOutput struct {

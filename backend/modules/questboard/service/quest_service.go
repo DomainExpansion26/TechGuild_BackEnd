@@ -35,7 +35,7 @@ type QuestService interface {
 	RejectQuest(userID string, questID string, req questboarddto.RejectQuestBody) (*questboarddto.RejectQuestResponse, error)
 	UpdateQuest(userID string, questID string, req questboarddto.UpdateQuestBody) (*questboarddto.UpdateQuestResponse, error)
 	SaveQuest(userID string, questID string) (*questboarddto.SaveQuestResponse, error)
-	ListSavedQuests(userID string) (*questboarddto.ListQuestsResponse, error)
+	ListSavedQuests(userID string, page, limit int) (*questboarddto.ListSavedQuestsResponse, error)
 	GetBoardSummary(userID string) (*questboarddto.QuestBoardSummaryResponse, error)
 }
 
@@ -926,13 +926,23 @@ func (s *questService) SaveQuest(userID string, questID string) (*questboarddto.
 // ============================================================
 // 8. ListSavedQuests — the caller's bookmarks
 // ============================================================
-func (s *questService) ListSavedQuests(userID string) (*questboarddto.ListQuestsResponse, error) {
+func (s *questService) ListSavedQuests(userID string, page, limit int) (*questboarddto.ListSavedQuestsResponse, error) {
 	userUUID, err := uuid.Parse(userID)
 	if err != nil {
 		return nil, apperrors.ErrInvalidUserID
 	}
 
-	quests, err := s.questRepo.ListSavedQuests(userUUID)
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+	offset := (page - 1) * limit
+
+	quests, total, err := s.questRepo.ListSavedQuestsPaginated(userUUID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list saved quests: %w", err)
 	}
@@ -957,7 +967,12 @@ func (s *questService) ListSavedQuests(userID string) (*questboarddto.ListQuests
 		items[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts)
 	}
 
-	return &questboarddto.ListQuestsResponse{Quests: items, Total: len(items)}, nil
+	return &questboarddto.ListSavedQuestsResponse{
+		Quests: items,
+		Total:  int(total),
+		Page:   page,
+		Limit:  limit,
+	}, nil
 }
 
 // ============================================================

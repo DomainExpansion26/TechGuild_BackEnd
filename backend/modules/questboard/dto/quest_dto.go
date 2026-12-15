@@ -258,10 +258,20 @@ type SaveQuestOutput struct {
 	Body SaveQuestResponse
 }
 
-type ListSavedQuestsInput struct{}
+type ListSavedQuestsInput struct {
+	Page  int `query:"page" default:"1" minimum:"1"`
+	Limit int `query:"limit" default:"20" minimum:"1" maximum:"100"`
+}
+
+type ListSavedQuestsResponse struct {
+	Quests []QuestListItem `json:"quests"`
+	Total  int             `json:"total"`
+	Page   int             `json:"page"`
+	Limit  int             `json:"limit"`
+}
 
 type ListSavedQuestsOutput struct {
-	Body ListQuestsResponse
+	Body ListSavedQuestsResponse
 }
 
 // ---------- Freelancer Quest Board Summary ----------

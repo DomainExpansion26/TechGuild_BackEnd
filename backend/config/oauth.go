@@ -1,13 +1,11 @@
 package config
 
-import (
-	"os"
-
-	"github.com/joho/godotenv"
-)
+import "os"
 
 func getEnv(key string) string {
-	_ = godotenv.Load()
+	if os.Getenv(key) == "" {
+		_, _ = LoadEnvFile()
+	}
 	return os.Getenv(key)
 }
 
