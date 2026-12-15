@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
-	"log"
+	"errors"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	apidoc "techguild-backend/apidoc"
 	razorpay "techguild-backend/integrations/razorpay"
 	authctl "techguild-backend/modules/auth/controller"
@@ -30,6 +33,7 @@ import (
 	walletrepo "techguild-backend/modules/wallet/repository"
 	walletrt "techguild-backend/modules/wallet/routes"
 	walletsvc "techguild-backend/modules/wallet/service"
+	"time"
 
 	chatconfig "techguild-chat/config"
 	chatctl "techguild-chat/controllers"
@@ -48,21 +52,40 @@ import (
 )
 
 func main() {
+	logger := utils.InitLogger()
 
 	cfg, err := config.LoadConfig()
 	if err != nil {
-		log.Fatal(err)
+		// log.Fatal(err)
+		logger.Error("Failed to load config : ", "error", err)
+		return
 	}
 
-	postgres.ConnectDatabase()
+	// signal notify context
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	postgres.ConnectDatabase(cfg)
 
 	migration.Migrate()
 
 	jobs.StartCleanupJob()
 
-	router := gin.Default()
+	ipResolver, err := utils.NewIPResolver(cfg.TrustedProxies)
+	if err != nil {
+		logger.Error("IP resolver initialization failed", "error", err)
+		os.Exit(1)
+	}
 
+	// it gives a clean router
+	router := gin.New()
+
+	router.Use(middleware.RequestID())
+	router.Use(gin.Recovery())
 	router.Use(middleware.CORS(cfg))
+
+	// SEC-201: Trusted client IP resolution
+	router.Use(middleware.ResolveClientIP(ipResolver))
 
 	router.Static("/uploads", "./uploads")
 
@@ -75,6 +98,8 @@ func main() {
 	})
 
 	router.GET("/health", func(c *gin.Context) {
+		logger := middleware.LoggerFromContext(c.Request.Context())
+		logger.Info("Health endpoint called")
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
@@ -116,16 +141,14 @@ func main() {
 	verificationService.SetKYCPolicy(cfg.KYCPolicy)
 
 	// ---- Phase 4: KYC submit rate limiting ----
-	ipResolver, err := utils.NewIPResolver(cfg.TrustedProxies)
-	if err != nil {
-		log.Fatalf("IP resolver init: %v", err)
-	}
 	attemptsRepo := kycrepo.NewAttemptsRepository()
 	if err := verificationService.SetRateLimiter(attemptsRepo, ipResolver, cfg.KYCIPPepper); err != nil {
-		log.Fatalf("KYC rate limiter init: %v", err)
+		// log.Fatalf("KYC rate limiter init: %v", err)
+		logger.Error("KYC rate limiter initialization failed", "error", err)
+		os.Exit(1)
 	}
 
-	kycjobs.StartKYCRouter(context.Background(), verificationService, cfg.RouterIntervalSeconds, 50)
+	kycjobs.StartKYCRouter(signalCtx, verificationService, cfg.RouterIntervalSeconds, 50)
 
 	// --------------------------------------------------
 	// Quest Milestone flow
@@ -148,7 +171,7 @@ func main() {
 	// KYC document retention cron (DPDP Act): deletes document images for
 	// approved/rejected records after KYCDocRetentionDays. Pending and
 	// under_review records are never touched — admins need them to review.
-	go kycjobs.StartKYCDocumentCleanup(context.Background(), cfg.KYCDocRetentionDays)
+	go kycjobs.StartKYCDocumentCleanup(signalCtx, cfg.KYCDocRetentionDays)
 
 	// --------------------------------------------------
 	// Wallet + Withdrawal + Refund
@@ -185,7 +208,9 @@ func main() {
 
 	chatCfg, err := chatconfig.LoadConfig()
 	if err != nil {
-		log.Fatal(err)
+		// log.Fatal(err)
+		logger.Error("Failed to load chat config", "error", err)
+		return
 	}
 
 	centrifugoService := chatsvc.NewCentrifugoService(chatCfg, postgres.DB)
@@ -262,11 +287,55 @@ func main() {
 	// routes.RegisterProjectApplicationRoutes(api)
 	// routes.RegisterSubmissionRoutes(api)
 
-	log.Println("Server running on :8080")
-
-	if err := router.Run(":8080"); err != nil {
-		log.Fatal(err)
+	port := cfg.Port
+	if port == "" {
+		port = "8080"
 	}
+
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	logger.Info("Server started successfully")
+
+	serverErr := make(chan error, 1)
+
+	go func() {
+		logger.Info("HTTP server listening on", "address", server.Addr)
+		serverErr <- server.ListenAndServe()
+	}()
+
+	// wait for either a server error or shutdown signal.
+	select {
+	case err := <-serverErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("HTTP server failed:", "error", err)
+		}
+		return
+
+	case <-signalCtx.Done():
+		logger.Info("Shutdown signal received")
+	}
+
+	// give extra http requests time to finish
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	logger.Info("Shutting down the server")
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		logger.Error("Graceful shutdown failed", "error", err)
+		if closeErr := server.Close(); closeErr != nil {
+			logger.Error("Server close failed:", "error", closeErr)
+		}
+	}
+
+	logger.Info("Server gracefully stopped")
 }
 
 // {

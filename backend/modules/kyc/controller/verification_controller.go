@@ -184,13 +184,38 @@ func (c *VerificationController) GetStatusHandler(ctx context.Context, input *ky
 // ==========================================
 
 func (c *VerificationController) AdminGetQueueHandler(ctx context.Context, input *kycdto.GetAdminPendingListInput) (*kycdto.GetAdminPendingListOutput, error) {
-	items, err := c.service.AdminGetQueue()
+	page := input.Page
+	limit := input.Limit
+
+	if page < 1 {
+		page = 1
+	}
+
+	if limit <= 0 {
+		limit = 20
+	}
+
+	if limit > 100 {
+		limit = 100
+	}
+
+	offset := (page - 1) * limit
+
+	items, total, err := c.service.AdminGetQueue(limit, offset)
 	if err != nil {
 		return nil, huma.Error500InternalServerError(err.Error())
 	}
 
 	return &kycdto.GetAdminPendingListOutput{
-		Body: kycdto.AdminVerificationListResponse{Items: items},
+		Body: kycdto.AdminVerificationListResponse{
+			Items: items,
+			Pagination: kycdto.QueuePaginationMeta{
+				Limit:   limit,
+				Offset:  offset,
+				Total:   total,
+				HasMore: int64(offset+limit) < total,
+			},
+		},
 	}, nil
 }
 

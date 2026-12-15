@@ -30,7 +30,7 @@ var ()
 
 type QuestApplicationService interface {
 	ApplyToQuest(userID, questID string, req questboarddto.ApplyQuestBody) (*questboarddto.ApplyQuestResponse, error)
-	ListApplications(userID, questID, status string) (*questboarddto.ListApplicationsResponse, error)
+	ListApplications(userID, questID, status string, page, limit int) (*questboarddto.ListApplicationsResponse, error)
 	AcceptApplication(userID, questID, applicationID string) (*questboarddto.AcceptApplicationResponse, error)
 	RejectApplication(userID, questID, applicationID, reason string) (*questboarddto.RejectApplicationResponse, error)
 	WithdrawApplication(userID, questID, applicationID string) (*questboarddto.WithdrawApplicationResponse, error)
@@ -244,7 +244,7 @@ func (s *questApplicationService) ApplyToQuest(userID, questID string, req quest
 }
 
 // ============ 2. LIST ============
-func (s *questApplicationService) ListApplications(userID, questID, status string) (*questboarddto.ListApplicationsResponse, error) {
+func (s *questApplicationService) ListApplications(userID, questID, status string, page, limit int) (*questboarddto.ListApplicationsResponse, error) {
 	userUUID, err := uuid.Parse(userID)
 	if err != nil {
 		return nil, apperrors.ErrInvalidUserID
@@ -261,21 +261,30 @@ func (s *questApplicationService) ListApplications(userID, questID, status strin
 
 	// Client sees all
 	if quest.ClientID == userUUID {
-		apps, err := s.appRepo.ListByQuestID(qUUID, status)
+		offset := (page - 1) * limit
+
+		apps, total, err := s.appRepo.ListByQuestIDPaginated(qUUID, status, limit, offset)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list applications: %w", err)
 		}
+
 		items := make([]questboarddto.ApplicationItem, len(apps))
 		for i := range apps {
 			items[i] = toApplicationItem(&apps[i])
 		}
-		return &questboarddto.ListApplicationsResponse{Applications: items, Total: len(items)}, nil
+
+		return &questboarddto.ListApplicationsResponse{
+			Applications: items,
+			Total:        int(total),
+			Page:         page,
+			Limit:        limit,
+		}, nil
 	}
 
 	// Freelancer/party lead sees only their own application
 	own, _ := s.appRepo.FindByQuestAndFreelancer(qUUID, userUUID)
 	if own == nil {
-		return &questboarddto.ListApplicationsResponse{Applications: []questboarddto.ApplicationItem{}, Total: 0}, nil
+		return &questboarddto.ListApplicationsResponse{Applications: []questboarddto.ApplicationItem{}, Total: 0, Page: page, Limit: limit}, nil
 	}
 	// Preload Freelancer + Party for response
 	full, err := s.appRepo.FindByID(own.ID)
@@ -285,6 +294,8 @@ func (s *questApplicationService) ListApplications(userID, questID, status strin
 	return &questboarddto.ListApplicationsResponse{
 		Applications: []questboarddto.ApplicationItem{toApplicationItem(full)},
 		Total:        1,
+		Page:         page,
+		Limit:        limit,
 	}, nil
 }
 

@@ -42,13 +42,30 @@ func ListApplicationsHandler(ctx context.Context, input *questboarddto.ListAppli
 	if err != nil {
 		return nil, huma.Error401Unauthorized("not authenticated")
 	}
-	res, err := questboardsvc.NewQuestApplicationService().ListApplications(userID, input.ID, input.Status)
+
+	page := input.Page
+	limit := input.Limit
+
+	if page < 1 {
+		page = 1
+	}
+
+	if limit <= 0 {
+		limit = 20
+	}
+
+	if limit > 100 {
+		limit = 100
+	}
+
+	res, err := questboardsvc.NewQuestApplicationService().ListApplications(userID, input.ID, input.Status, page, limit)
 	if err != nil {
 		if errors.Is(err, apperrors.ErrQuestNotFound) {
 			return nil, huma.Error404NotFound(err.Error())
 		}
 		return nil, huma.Error400BadRequest(err.Error())
 	}
+
 	return &questboarddto.ListApplicationsOutput{Body: *res}, nil
 }
 

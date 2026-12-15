@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"techguild-backend/apperrors"
 	mailer "techguild-backend/integrations/mailer"
 	authdto "techguild-backend/modules/auth/dto"
@@ -42,7 +43,11 @@ func NewAuthService(redisClient *redis.Client, cfg *config.Config) *AuthService 
 	}
 }
 
-func (s *AuthService) Register(req authdto.RegisterRequest) error {
+func (s *AuthService) Register(req authdto.RegisterRequest, ipAddress string) error {
+	if err := s.checkRegisterRateLimit(ipAddress); err != nil {
+		return err
+	}
+
 	req.Email = utils.NormalizeEmail(req.Email)
 	req.FirstName = utils.NormalizeName(req.FirstName)
 	req.LastName = utils.NormalizeName(req.LastName)
@@ -145,7 +150,8 @@ func (s *AuthService) sendWithRetry(email, token, userID string) {
 		}
 	}
 	// Saare attempts fail — ab isse "silently lost" nahi hone denge
-	log.Printf("CRITICAL: verification email permanently failed for user_id=%s email=%s", userID, email)
+	// log.Printf("CRITICAL: verification email permanently failed for user_id=%s email=%s", userID, email)
+	slog.Error("Verification email permanently failed", "user_id", userID, "email", utils.RedactSensitiveData(email))
 	// TODO: yaha ek persistent failure record daalo (DB table ya monitoring alert)
 }
 
@@ -310,6 +316,46 @@ const (
 	loginMaxAttempts   = 5
 	loginAttemptWindow = 5 * time.Minute
 )
+
+const (
+	registerMaxAttempts   = 5
+	registerAttemptWindow = 5 * time.Minute
+)
+
+const (
+	resetPasswordMaxAttempts = 5
+	resetPasswordWindow      = 5 * time.Minute
+)
+
+func registerAttemptKey(ip string) string {
+	return "register_attempts:" + ip
+}
+
+// checkRegisterRateLimit counts all registration requests from an IP.
+func (s *AuthService) checkRegisterRateLimit(ip string) error {
+	if s.verificationRepo.Redis == nil {
+		return nil
+	}
+
+	ctx := context.Background()
+	key := registerAttemptKey(ip)
+
+	count, err := s.verificationRepo.Redis.Incr(ctx, key).Result()
+	if err != nil {
+		log.Printf("register rate limit error: %v", err)
+		return nil // Fail open, same as existing login limiter.
+	}
+
+	if count == 1 {
+		_ = s.verificationRepo.Redis.Expire(ctx, key, registerAttemptWindow).Err()
+	}
+
+	if count > registerMaxAttempts {
+		return apperrors.ErrTooManyFailedAttempts
+	}
+
+	return nil
+}
 
 func loginAttemptKey(email, ip string) string {
 	return "login_attempts:" + email + ":" + ip
@@ -582,7 +628,40 @@ func (s *AuthService) ForgotPassword(req authdto.ForgotPasswordRequest) error {
 	return nil
 }
 
-func (s *AuthService) ResetPassword(token string, req authdto.ResetPasswordRequest) error {
+func resetPasswordAttemptKey(ip string) string {
+	return "reset_password_attempts:" + ip
+}
+
+func (s *AuthService) checkResetPasswordRateLimit(ip string) error {
+	if s.verificationRepo.Redis == nil {
+		return nil
+	}
+
+	ctx := context.Background()
+	key := resetPasswordAttemptKey(ip)
+
+	count, err := s.verificationRepo.Redis.Incr(ctx, key).Result()
+	if err != nil {
+		log.Printf("reset password rate limit error: %v", err)
+		return nil
+	}
+
+	if count == 1 {
+		_ = s.verificationRepo.Redis.Expire(ctx, key, resetPasswordWindow).Err()
+	}
+
+	if count > resetPasswordMaxAttempts {
+		return apperrors.ErrRateLimited
+	}
+
+	return nil
+}
+
+func (s *AuthService) ResetPassword(token string, req authdto.ResetPasswordRequest, ipAddress string) error {
+	if err := s.checkResetPasswordRateLimit(ipAddress); err != nil {
+		return err
+	}
+
 	// 1. JWT validity check (signature + expiry)
 	claims, err := kycsvc.ValidateResetPasswordToken(token)
 	if err != nil {

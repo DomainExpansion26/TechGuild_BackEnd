@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -11,6 +13,77 @@ import (
 
 	"techguild-backend/utils"
 )
+
+func isRegularFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
+// FindEnvFile locates the backend .env file regardless of which directory
+// the process is launched from (backend/, backend/cmd/server/, repo root,
+// workspace root, or a compiled binary path).
+func FindEnvFile() string {
+	if wd, err := os.Getwd(); err == nil {
+		dir := wd
+		for i := 0; i < 6; i++ {
+			for _, candidate := range []string{
+				filepath.Join(dir, ".env"),
+				filepath.Join(dir, "backend", ".env"),
+				filepath.Join(dir, "TechGuild_BackEnd", "backend", ".env"),
+			} {
+				if isRegularFile(candidate) {
+					return candidate
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		for i := 0; i < 4; i++ {
+			for _, candidate := range []string{
+				filepath.Join(dir, ".env"),
+				filepath.Join(dir, "backend", ".env"),
+			} {
+				if isRegularFile(candidate) {
+					return candidate
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+
+	if _, file, _, ok := runtime.Caller(0); ok {
+		candidate := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".env"))
+		if isRegularFile(candidate) {
+			return candidate
+		}
+	}
+
+	return ""
+}
+
+// LoadEnvFile finds and loads the backend .env file into the process
+// environment without overriding variables that are already set.
+func LoadEnvFile() (string, error) {
+	path := FindEnvFile()
+	if path == "" {
+		return "", os.ErrNotExist
+	}
+	if err := godotenv.Load(path); err != nil {
+		return path, err
+	}
+	return path, nil
+}
 
 func LoadConfig() (*Config, error) {
 
@@ -45,17 +118,23 @@ func LoadConfig() (*Config, error) {
 	viper.SetDefault("DOC_IN_SELFIE_REJECT_ON_MISMATCH", true)
 	viper.SetDefault("THRESHOLD_REQUIRE_QR", true)
 
-	viper.SetConfigFile(".env")
+	// PostgreSQL connection pool defaults
+	viper.SetDefault("DB_MAX_OPEN_CONNS", 25)
+	viper.SetDefault("DB_MAX_IDLE_CONNS", 10)
+	viper.SetDefault("DB_CONN_MAX_LIFETIME", "30m")
+	viper.SetDefault("DB_CONN_MAX_IDLE_TIME", "5m")
+
+	if envPath := FindEnvFile(); envPath != "" {
+		viper.SetConfigFile(envPath)
+		_ = viper.ReadInConfig()
+		// SEC-001: export .env into the process environment (without overriding
+		// real environment variables) BEFORE any secret is read via os.Getenv.
+		// viper.ReadInConfig only exposes .env keys through viper, not the
+		// environment, and package-level secret initialization was removed —
+		// lazy secret loading relies on this export having happened.
+		_ = godotenv.Load(envPath)
+	}
 	viper.AutomaticEnv()
-
-	_ = viper.ReadInConfig()
-
-	// SEC-001: export .env into the process environment (without overriding
-	// real environment variables) BEFORE any secret is read via os.Getenv.
-	// viper.ReadInConfig only exposes .env keys through viper, not the
-	// environment, and package-level secret initialization was removed —
-	// lazy secret loading relies on this export having happened.
-	_ = godotenv.Load()
 
 	cfg := &Config{
 		AppName: viper.GetString("APP_NAME"),
@@ -68,6 +147,12 @@ func LoadConfig() (*Config, error) {
 		DBUser:     viper.GetString("DB_USER"),
 		DBPassword: viper.GetString("DB_PASSWORD"),
 		DBSSLMode:  viper.GetString("DB_SSLMODE"),
+
+		// PostgresSQL connection pool configuration
+		DBMaxOpenConns:    viper.GetInt("DB_MAX_OPEN_CONNS"),
+		DBMaxIdleConns:    viper.GetInt("DB_MAX_IDLE_CONNS"),
+		DBConnMaxLifetime: viper.GetDuration("DB_CONN_MAX_LIFETIME"),
+		DBConnMaxIdleTime: viper.GetDuration("DB_CONN_MAX_IDLE_TIME"),
 
 		RedisHost:     viper.GetString("REDIS_HOST"),
 		RedisPort:     viper.GetString("REDIS_PORT"),
@@ -183,6 +268,11 @@ func validateProductionSecrets() error {
 func isProductionEnv() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("GIN_MODE")), "release")
+}
+
+// this function reports whether the application is running in production
+func IsProductionEnv() bool {
+	return isProductionEnv()
 }
 
 // getIntWithDefault reads an int key, falling back to the registered default

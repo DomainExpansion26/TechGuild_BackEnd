@@ -292,6 +292,10 @@ func (s *TwoFactorService) VerifyRecoveryCode(ctx context.Context, temporaryToke
 }
 
 func (s *TwoFactorService) RegenerateRecoveryCodes(ctx context.Context, userID uuid.UUID, password string, code string) ([]string, error) {
+	if err := s.checkRateLimit(ctx, "regen", userID); err != nil {
+		return nil, err
+	}
+
 	user, err := s.userRepo.GetUserByID(userID.String())
 	if err != nil {
 		return nil, errors.New("user not found")
@@ -304,6 +308,7 @@ func (s *TwoFactorService) RegenerateRecoveryCodes(ctx context.Context, userID u
 
 	if user.PasswordHash != "" {
 		if !utils.CheckPassword(password, user.PasswordHash) {
+			s.recordFailedAttempt(ctx, "regen", userID)
 			return nil, errors.New("incorrect password")
 		}
 	} else {
@@ -340,7 +345,11 @@ func (s *TwoFactorService) RegenerateRecoveryCodes(ctx context.Context, userID u
 
 // ---------- Disable ----------
 
-func (s *TwoFactorService) Disable(userID uuid.UUID, password, code string) error {
+func (s *TwoFactorService) Disable(ctx context.Context, userID uuid.UUID, password, code string) error {
+	if err := s.checkRateLimit(ctx, "disable", userID); err != nil {
+		return err
+	}
+
 	user, err := s.userRepo.GetUserByID(userID.String())
 	if err != nil {
 		return errors.New("user not found")
@@ -349,6 +358,7 @@ func (s *TwoFactorService) Disable(userID uuid.UUID, password, code string) erro
 	// OAuth-only users have no password — skip password check, rely on TOTP code alone for verification
 	if user.PasswordHash != "" {
 		if !utils.CheckPassword(password, user.PasswordHash) {
+			s.recordFailedAttempt(ctx, "disable", userID)
 			return errors.New("incorrect password")
 		}
 	}
@@ -363,8 +373,11 @@ func (s *TwoFactorService) Disable(userID uuid.UUID, password, code string) erro
 		return err
 	}
 	if !s.totp.VerifyCode(secret, code) {
+		s.recordFailedAttempt(ctx, "disable", userID)
 		return errors.New("invalid authenticator code")
 	}
+
+	s.clearFailedAttempts(ctx, "disable", userID)
 
 	if err := s.tfaRepo.UpdateStatus(userID, map[string]interface{}{
 		"status":      models.TwoFAStatusDisabled,

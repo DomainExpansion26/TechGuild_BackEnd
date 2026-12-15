@@ -19,7 +19,14 @@ var (
 func loadSecret(envKey string) []byte {
 	v := os.Getenv(envKey)
 	if v == "" {
-		_ = godotenv.Load("../../../.env", "../../.env", "../.env", ".env")
+		_ = godotenv.Load(
+			"../../../.env",
+			"../../.env",
+			"../.env",
+			".env",
+			"backend/.env",
+			"TechGuild_BackEnd/backend/.env",
+		)
 		v = os.Getenv(envKey)
 	}
 	if v == "" {

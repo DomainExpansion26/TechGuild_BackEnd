@@ -30,7 +30,15 @@ func NewAuthController(cfg *config.Config) *AuthController {
 func (c *AuthController) RegisterHandler(ctx context.Context, input *authdto.RegisterInput) (*authdto.RegisterOutput, error) {
 	authService := authsvc.NewAuthService(postgres.RedisDB, c.cfg)
 
-	if err := authService.Register(input.Body); err != nil {
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client ip unavailable")
+	}
+
+	if err := authService.Register(input.Body, ip); err != nil {
+		if errors.Is(err, apperrors.ErrTooManyFailedAttempts) {
+			return nil, huma.Error429TooManyRequests(err.Error())
+		}
 		return nil, huma.Error400BadRequest(err.Error())
 	}
 
@@ -44,7 +52,12 @@ func (c *AuthController) RegisterHandler(ctx context.Context, input *authdto.Reg
 func (c *AuthController) LoginHandler(ctx context.Context, input *authdto.LoginInput) (*authdto.LoginOutput, error) {
 	authService := authsvc.NewAuthService(postgres.RedisDB, c.cfg)
 
-	ip := utils.GetClientIP(input.ForwardedFor)
+	// ip := utils.GetClientIP(input.ForwardedFor)
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client ip unavailable")
+	}
+
 	device := input.UserAgent
 	res, refreshToken, err := authService.Login(input.Body, device, ip, input.UserAgent)
 	if err != nil {
@@ -81,7 +94,11 @@ func (c *AuthController) LoginHandler(ctx context.Context, input *authdto.LoginI
 func (c *AuthController) VerifyEmailHandler(ctx context.Context, input *authdto.VerifyEmailInput) (*authdto.VerifyEmailOutput, error) {
 	authService := authsvc.NewAuthService(postgres.RedisDB, c.cfg)
 
-	ip := utils.GetClientIP(input.ForwardedFor)
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client ip unavailable")
+	}
+
 	res, refreshToken, err := authService.VerifyEmail(
 		authdto.VerifyEmailRequest{Token: input.Token},
 		input.UserAgent,
@@ -178,7 +195,11 @@ func (c *AuthController) RefreshTokenHandler(ctx context.Context, input *authdto
 
 	authService := authsvc.NewAuthService(postgres.RedisDB, c.cfg)
 
-	ip := utils.GetClientIP(input.ForwardedFor)
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client ip unavailable")
+	}
+
 	res, newRefreshToken, err := authService.RefreshToken(oldToken, input.UserAgent, ip, input.UserAgent)
 	if err != nil {
 		return nil, huma.Error401Unauthorized(err.Error())
@@ -203,10 +224,18 @@ func (c *AuthController) RefreshTokenHandler(ctx context.Context, input *authdto
 // ---------- ResetPassword ----------
 
 func (c *AuthController) ResetPasswordHandler(ctx context.Context, input *authdto.ResetPasswordInput) (*authdto.ResetPasswordOutput, error) {
+	ip, ok := utils.GetClientIPFromContext(ctx)
+	if !ok {
+		return nil, huma.Error500InternalServerError("client ip unavailable")
+	}
+
 	authService := authsvc.NewAuthService(postgres.RedisDB, c.cfg)
 
 	// Token URL query se, password body se
-	if err := authService.ResetPassword(input.Token, input.Body); err != nil {
+	if err := authService.ResetPassword(input.Token, input.Body, ip); err != nil {
+		if errors.Is(err, apperrors.ErrRateLimited) {
+			return nil, huma.Error429TooManyRequests(err.Error())
+		}
 		return nil, huma.Error400BadRequest(err.Error())
 	}
 
