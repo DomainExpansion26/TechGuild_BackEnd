@@ -37,8 +37,8 @@ type VerificationRecordsRepository interface {
 	DeleteDocumentByType(recordID string, docType string) error // NAYA: Re-upload ke time purana delete karne ke liye
 
 	// Admin Flow
-	GetPendingVerifications() ([]models.VerificationRecord, error)
-	GetVerificationQueue() ([]models.VerificationRecord, error)
+	GetPendingVerifications(limit, offset int) ([]models.VerificationRecord, int64, error)
+	GetVerificationQueue(limit, offset int) ([]models.VerificationRecord, int64, error)
 	ApproveVerification(id string) error
 	RejectVerification(id string, reason string) error
 
@@ -163,20 +163,46 @@ func (r *verificationRecordsRepository) DeleteDocumentByType(recordID string, do
 
 // ---------------- Admin Flow ----------------
 
-func (r *verificationRecordsRepository) GetPendingVerifications() ([]models.VerificationRecord, error) {
+func (r *verificationRecordsRepository) GetPendingVerifications(limit, offset int) ([]models.VerificationRecord, int64, error) {
 	var records []models.VerificationRecord
-	err := postgres.DB.Where("status = ?", models.VerificationPending).Order("created_at ASC").Find(&records).Error
-	return records, err
+	var total int64
+
+	// err := postgres.DB.Where("status = ?", models.VerificationPending).Order("created_at ASC").Find(&records).Error
+	query := postgres.DB.Model(&models.VerificationRecord{}).Where("status = ?", models.VerificationPending)
+
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	err := query.
+		Order("created_at ASC").
+		Order("id ASC").
+		Limit(limit).
+		Offset(offset).
+		Find(&records).Error
+
+	return records, total, err
 }
 
-func (r *verificationRecordsRepository) GetVerificationQueue() ([]models.VerificationRecord, error) {
+func (r *verificationRecordsRepository) GetVerificationQueue(limit, offset int) ([]models.VerificationRecord, int64, error) {
 	var records []models.VerificationRecord
-	err := postgres.DB.
-		Where("status = ?", models.VerificationPending).
+	var total int64
+
+	query := postgres.DB.Model(&models.VerificationRecord{}).Where("status = ?", models.VerificationPending)
+
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	err := query.
 		Preload("User").
-		Order("submitted_at ASC"). // NAYA: Sort by submission time
+		Order("submitted_at ASC").
+		Order("id ASC").
+		Limit(limit).
+		Offset(offset).
 		Find(&records).Error
-	return records, err
+
+	return records, total, err
 }
 
 func (r *verificationRecordsRepository) ApproveVerification(id string) error {

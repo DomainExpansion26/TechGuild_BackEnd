@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"fmt"
 	"strings"
 	"testing"
@@ -165,5 +166,32 @@ func TestLoadConfig_ProductionValidSecretsStarts(t *testing.T) {
 
 	if _, err := LoadConfig(); err != nil {
 		t.Fatalf("production startup with all secrets set must succeed, got: %v", err)
+	}
+}
+
+func TestFindEnvFile_FromMultipleWorkingDirs(t *testing.T) {
+	backendDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve backend dir: %v", err)
+	}
+	want := filepath.Join(backendDir, ".env")
+	if !isRegularFile(want) {
+		t.Skip("backend/.env not present in workspace")
+	}
+
+	dirs := []string{
+		backendDir,
+		filepath.Join(backendDir, "cmd", "server"),
+		filepath.Dir(backendDir),
+		filepath.Dir(filepath.Dir(backendDir)),
+	}
+	for _, dir := range dirs {
+		t.Run(dir, func(t *testing.T) {
+			t.Chdir(dir)
+			got := FindEnvFile()
+			if got != want {
+				t.Fatalf("FindEnvFile() from %q = %q, want %q", dir, got, want)
+			}
+		})
 	}
 }

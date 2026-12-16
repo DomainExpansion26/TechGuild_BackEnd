@@ -199,7 +199,7 @@ func (c *QuestController) ListSavedQuestsHandler(ctx context.Context, input *que
 		return nil, huma.Error401Unauthorized("user is not authenticated")
 	}
 
-	res, err := c.svc.ListSavedQuests(userID)
+	res, err := c.svc.ListSavedQuests(userID, input.Page, input.Limit)
 	if err != nil {
 		if errors.Is(err, apperrors.ErrInvalidUserID) {
 			return nil, huma.Error401Unauthorized(err.Error())

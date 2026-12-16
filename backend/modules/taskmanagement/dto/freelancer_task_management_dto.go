@@ -52,6 +52,8 @@ type FreelancerTMDSummaryOutput struct {
 type FreelancerTMDActiveQuestsInput struct {
 	Status string `query:"status" default:"active" enum:"active,completed,closed,all" doc:"Quest lifecycle bucket"`
 	Sort   string `query:"sort" default:"default" enum:"default,due_soon,priority" doc:"Row ordering: created_at DESC, nearest end date first, or high-medium-low priority"`
+	Page   int    `query:"page" default:"1" minimum:"1"`
+	Limit  int    `query:"limit" default:"20" minimum:"1" maximum:"100"`
 }
 
 // FreelancerActiveQuestItem is the shared quest card used by the Multi-Quest
@@ -76,6 +78,8 @@ type FreelancerActiveQuestItem struct {
 
 type FreelancerTMDActiveQuestsResponse struct {
 	Total  int                         `json:"total"`
+	Page   int                         `json:"page"`
+	Limit  int                         `json:"limit"`
 	Quests []FreelancerActiveQuestItem `json:"quests"`
 }
 
@@ -200,10 +204,15 @@ type FreelancerTMDExportPackageOutput struct {
 
 type FreelancerTMDExportedPackagesInput struct {
 	Status string `query:"status" default:"all" enum:"all,ready_to_upload,used,expired" doc:"Filter by package status"`
+	Page   int    `query:"page" default:"1" minimum:"1"`
+	Limit  int    `query:"limit" default:"20" minimum:"1" maximum:"100"`
 }
 
 type FreelancerTMDExportedPackagesResponse struct {
 	Packages []FreelancerTMDExportPackageItem `json:"packages"`
+	Total    int                              `json:"total"`
+	Page     int                              `json:"page"`
+	Limit    int                              `json:"limit"`
 }
 
 type FreelancerTMDExportedPackagesOutput struct {

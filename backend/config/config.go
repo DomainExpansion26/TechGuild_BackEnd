@@ -1,5 +1,7 @@
 package config
 
+import "time"
+
 // KYCPolicy configures the Go KYC router (verification_router.go).
 //
 // It MUST mirror the Python worker's config block (kyc-ml-service/config.py):
@@ -104,6 +106,12 @@ type Config struct {
 	DBUser     string
 	DBPassword string
 	DBSSLMode  string
+
+	// PostgresSQL connection pools configuration
+	DBMaxOpenConns    int
+	DBMaxIdleConns    int
+	DBConnMaxLifetime time.Duration
+	DBConnMaxIdleTime time.Duration
 
 	RedisHost     string
 	RedisPort     string

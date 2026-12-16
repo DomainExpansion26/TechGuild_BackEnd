@@ -7,10 +7,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+
+	"techguild-backend/config"
 )
 
 var DB *gorm.DB
@@ -28,11 +29,15 @@ func redisTLSEnabled() bool {
 	}
 }
 
-func ConnectDatabase() {
+func ConnectDatabase(cfg *config.Config) {
 
-	err := godotenv.Load()
+	envPath, err := config.LoadEnvFile()
 	if err != nil {
-		log.Println(".env file not found")
+		if os.Getenv("DATABASE_URL") == "" {
+			log.Println(".env file not found")
+		}
+	} else {
+		log.Printf("Loaded .env from %s", envPath)
 	}
 	dsn := os.Getenv("DATABASE_URL")
 
@@ -51,6 +56,30 @@ func ConnectDatabase() {
 	if err != nil {
 		log.Fatal("Postgres connection failed:", err)
 	}
+
+	sqlDB, err := DB.DB()
+	if err != nil {
+		log.Fatal("Postgres sql.DB initialization failed:", err)
+	}
+
+	if cfg != nil {
+		sqlDB.SetMaxOpenConns(cfg.DBMaxOpenConns)
+		sqlDB.SetMaxIdleConns(cfg.DBMaxIdleConns)
+		sqlDB.SetConnMaxLifetime(cfg.DBConnMaxLifetime)
+		sqlDB.SetConnMaxIdleTime(cfg.DBConnMaxIdleTime)
+	}
+
+	stats := sqlDB.Stats()
+
+	log.Printf(
+		"[PostgreSQL] Connection pool initialized: "+
+			"OpenConnections=%d InUse=%d Idle=%d MaxOpenConnections=%d",
+		stats.OpenConnections,
+		stats.InUse,
+		stats.Idle,
+		stats.MaxOpenConnections,
+	)
+
 	log.Println("PostgreSQL Connected")
 	redisHost := os.Getenv("REDIS_HOST")
 	redisPort := os.Getenv("REDIS_PORT")

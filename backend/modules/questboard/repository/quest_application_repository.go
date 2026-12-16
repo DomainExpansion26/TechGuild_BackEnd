@@ -13,6 +13,9 @@ type QuestApplicationRepository interface {
 	FindByID(id uuid.UUID) (*models.QuestApplication, error)
 	FindByQuestAndFreelancer(questID, freelancerID uuid.UUID) (*models.QuestApplication, error)
 	ListByQuestID(questID uuid.UUID, status string) ([]models.QuestApplication, error)
+
+	ListByQuestIDPaginated(questID uuid.UUID, status string, limit, offset int) ([]models.QuestApplication, int64, error)
+
 	// CountByStatusForFreelancer returns application counts grouped by status.
 	CountByStatusForFreelancer(freelancerID uuid.UUID) (map[string]int64, error)
 	// ListRecentByFreelancer returns the freelancer's latest applications with Quest preloaded.
@@ -71,6 +74,43 @@ func (r *questApplicationRepository) ListByQuestID(questID uuid.UUID, status str
 	var apps []models.QuestApplication
 	err := q.Preload("Freelancer").Preload("Party").Order("created_at DESC").Find(&apps).Error
 	return apps, err
+}
+
+func (r *questApplicationRepository) ListByQuestIDPaginated(questID uuid.UUID, status string, limit, offset int) ([]models.QuestApplication, int64, error) {
+	var apps []models.QuestApplication
+	var total int64
+
+	countQuery := r.db.Model(&models.QuestApplication{}).Where("quest_id = ?", questID)
+
+	if status != "" {
+		countQuery = countQuery.Where("status = ?", status)
+	}
+
+	if err := countQuery.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	query := r.db.Where("quest_id = ?", questID)
+
+	if status != "" {
+		query = query.Where("status = ?", status)
+	}
+
+	// 	- Count() it count total matching applications
+	// - status same in both filter count and list
+	// - Limit() it controls maximum quantity of records
+	// - Offset() it controls skip records according to page
+	// - id DESC provide stable secondary ordering
+	err := query.
+		Preload("Freelancer").
+		Preload("Party").
+		Order("created_at DESC").
+		Order("id DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&apps).Error
+
+	return apps, total, err
 }
 
 func (r *questApplicationRepository) Update(app *models.QuestApplication) error {
