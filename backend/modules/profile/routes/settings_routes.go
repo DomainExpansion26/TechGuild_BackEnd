@@ -45,6 +45,39 @@ func RegisterSettingsRoutes(api huma.API, c *profilectl.SettingsController) {
 		},
 	}, c.UpdateAccountSettingsHandler)
 
+	// request email change
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "request-email-change",
+		Method:      "POST",
+		Path:        "/v1/settings/account/email",
+		Tags:        []string{"Common / Settings & Webhooks"},
+		Summary:     "[Common] Request email change",
+		Description: "Sends a verification link to the new email address. The link is valid for 30 minutes.",
+		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Required: true,
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: profiledto.RequestEmailChangeRequest{
+						OldEmail: "aarav.sharma@example.in",
+						NewEmail: "aarav.sharma@newdomain.in",
+					},
+				},
+			},
+		},
+	}, c.RequestEmailChangeHandler)
+
+	// verify email change
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{},
+		OperationID: "verify-email-change",
+		Method:      "GET",
+		Path:        "/v1/settings/account/email/verify",
+		Tags:        []string{"Common / Settings & Webhooks"},
+		Summary:     "[Common] Verify email change",
+	}, c.VerifyEmailChangeHandler)
+
 	// fetch notification settings info
 	huma.Register(api, huma.Operation{
 		Security:    []map[string][]string{{"BearerAuth": {}}},
@@ -70,9 +103,9 @@ func RegisterSettingsRoutes(api huma.API, c *profilectl.SettingsController) {
 			Content: map[string]*huma.MediaType{
 				"application/json": {
 					Example: profiledto.UpdateNotificationsRequest{
-						Preferences: profiledto.NotificationPreference{
-							Email: true,
-							Push:  true,
+						NewProjectInvites: &profiledto.NotificationPreferencePatch{
+							Email: boolPtr(true),
+							Push:  boolPtr(false),
 						},
 					},
 				},
@@ -105,11 +138,23 @@ func RegisterSettingsRoutes(api huma.API, c *profilectl.SettingsController) {
 				"application/json": {
 					Example: profiledto.UpdatePrivacyRequest{
 						ProfileVisibility: "public",
+						ShowEarnings:      boolPtr(true),
 					},
 				},
 			},
 		},
 	}, c.UpdatePrivacySettingsHandler)
+
+	// export account and profile data
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "export-privacy-data",
+		Method:      "POST",
+		Path:        "/v1/settings/privacy/export",
+		Tags:        []string{"Common / Settings & Webhooks"},
+		Summary:     "[Common] Export account and profile data",
+		Middlewares: authMw,
+	}, c.ExportPrivacyDataHandler)
 
 	// fetch billing settings info
 	huma.Register(api, huma.Operation{
@@ -243,4 +288,8 @@ func RegisterSettingsRoutes(api huma.API, c *profilectl.SettingsController) {
 		Summary:     "[Common] Sign out of all other sessions",
 		Middlewares: authMw,
 	}, c.SignOutOtherSessionsHandler)
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }

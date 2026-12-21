@@ -59,6 +59,17 @@ func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 
 	huma.Register(api, huma.Operation{
 		Security:     []map[string][]string{{"BearerAuth": {}}},
+		OperationID:  "upload-cover",
+		Method:       "POST",
+		Path:         "/v1/profile/cover",
+		Tags:         []string{"Common / Profile & Verification"},
+		Summary:      "[Common] Upload cover",
+		Description:  "Uploads a cover image as `multipart/form-data` with a single required `cover` file field. Accepted content types: image/jpeg, image/png, image/webp. Maximum file size: 2 MiB.",
+		MaxBodyBytes: utils.MaxUploadBytes,
+		Middlewares:  authMw}, c.UploadCoverHandler)
+
+	huma.Register(api, huma.Operation{
+		Security:     []map[string][]string{{"BearerAuth": {}}},
 		OperationID:  "upload-logo",
 		Method:       "POST",
 		Path:         "/v1/profile/logo",
@@ -76,6 +87,14 @@ func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 		Tags:        []string{"Common / Profile & Verification"},
 		Summary:     "[Common] Delete avatar",
 		Middlewares: authMw}, c.DeleteAvatarHandler)
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "delete-cover",
+		Method:      "DELETE",
+		Path:        "/v1/profile/cover",
+		Tags:        []string{"Common / Profile & Verification"},
+		Summary:     "[Common] Delete cover",
+		Middlewares: authMw}, c.DeleteCoverHandler)
 	huma.Register(api, huma.Operation{
 		Security:    []map[string][]string{{"BearerAuth": {}}},
 		OperationID: "delete-logo",
@@ -155,11 +174,13 @@ func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 						ServiceCategories: utils.Ptr([]string{"Web Development", "Backend Development"}),
 						PortfolioURL:      utils.Ptr("https://cdn.techguild.in/portfolio/ananya-iyer"),
 						GithubURL:         utils.Ptr("https://github.com/ananya-iyer"),
-						LinkedinURL:       utils.Ptr("https://linkedin.com/in/ananya-iyer"),
-						ResumeURL:         utils.Ptr("https://cdn.techguild.in/resumes/ananya-iyer.pdf"),
+						LinkedinURL:       "https://linkedin.com/in/ananya-iyer",
+						ResumeURL:         "https://cdn.techguild.in/resumes/ananya-iyer.pdf",
 						DateOfBirth:       utils.Ptr("1990-01-15"),
 						Gender:            utils.Ptr("female"),
 						AvatarURL:         utils.Ptr("https://cdn.techguild.in/avatars/ananya-iyer.png"),
+						CoverURL:          utils.Ptr("https://cdn.techguild.in/covers/ananya-iyer.png"),
+						HoursPerWeek:      utils.Ptr(40),
 						PreferredLanguage: utils.Ptr("en"),
 						Phone:             utils.Ptr("+919812345678"),
 						TermsConfirmed:    utils.Ptr(true),

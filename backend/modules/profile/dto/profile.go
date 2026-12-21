@@ -15,6 +15,7 @@ type CreateIndividualProfileRequest struct {
 	DateOfBirth       *string `json:"date_of_birth,omitempty" format:"date" maxLength:"10" example:"1990-01-15"`
 	Gender            *string `json:"gender,omitempty" enum:"male,female,other" example:"female"`
 	AvatarURL         *string `json:"avatar_url,omitempty" format:"uri" maxLength:"2048" example:"https://cdn.techguild.in/avatars/ananya-iyer.png"`
+	CoverURL          *string `json:"cover_url,omitempty" format:"uri" maxLength:"2048" pattern:"^https?://" example:"https://cdn.techguild.in/covers/ananya-iyer.png"`
 	Bio               *string `json:"bio,omitempty" maxLength:"500" example:"Backend engineer with 8 years building Go services for fintech and logistics."`
 	Country           *string `json:"country,omitempty" maxLength:"100" example:"India"`
 	City              *string `json:"city,omitempty" maxLength:"100" example:"Bengaluru"`
@@ -24,14 +25,15 @@ type CreateIndividualProfileRequest struct {
 
 	ExperienceLevel   *string   `json:"experience_level,omitempty" enum:"junior,mid,senior,lead" example:"senior"`
 	Availability      *string   `json:"availability,omitempty" enum:"full-time,part-time,contract" example:"full-time"`
+	HoursPerWeek      *int      `json:"hours_per_week,omitempty" minimum:"1" maximum:"168" example:"40"`
 	Skills            *[]string `json:"skills,omitempty" maxItems:"50" maxLength:"100"`
 	ToolsTechnologies *[]string `json:"tools_technologies,omitempty" maxItems:"50" maxLength:"100"`
 	ServiceCategories *[]string `json:"service_categories,omitempty" maxItems:"50" maxLength:"100"`
 
 	PortfolioURL *string `json:"portfolio_url,omitempty" format:"uri" maxLength:"255" example:"https://cdn.techguild.in/portfolio/ananya-iyer"`
 	GithubURL    *string `json:"github_url,omitempty" format:"uri" maxLength:"255" example:"https://github.com/ananya-iyer"`
-	LinkedinURL  *string `json:"linkedin_url,omitempty" format:"uri" maxLength:"255" example:"https://linkedin.com/in/ananya-iyer"`
-	ResumeURL    *string `json:"resume_url,omitempty" format:"uri" maxLength:"255" example:"https://cdn.techguild.in/resumes/ananya-iyer.pdf"`
+	LinkedinURL  string  `json:"linkedin_url" required:"true" format:"uri" minLength:"1" maxLength:"255" pattern:"^https?://" example:"https://linkedin.com/in/ananya-iyer"`
+	ResumeURL    string  `json:"resume_url" required:"true" format:"uri" minLength:"1" maxLength:"255" pattern:"^https?://" example:"https://cdn.techguild.in/resumes/ananya-iyer.pdf"`
 
 	TermsConfirmed *bool `json:"terms_confirmed,omitempty" example:"true"`
 }
@@ -41,6 +43,7 @@ type UpdateIndividualProfileRequest struct {
 	DateOfBirth       *string `json:"date_of_birth,omitempty" format:"date" maxLength:"10" example:"1990-01-15"`
 	Gender            *string `json:"gender,omitempty" enum:"male,female,other" example:"female"`
 	AvatarURL         *string `json:"avatar_url,omitempty" format:"uri" maxLength:"2048" example:"https://cdn.techguild.in/avatars/ananya-iyer.png"`
+	CoverURL          *string `json:"cover_url,omitempty" format:"uri" maxLength:"2048" pattern:"^https?://" example:"https://cdn.techguild.in/covers/ananya-iyer.png"`
 	Bio               *string `json:"bio,omitempty" maxLength:"500" example:"Backend engineer with 8 years building Go services for fintech and logistics."`
 	Country           *string `json:"country,omitempty" maxLength:"100" example:"India"`
 	City              *string `json:"city,omitempty" maxLength:"100" example:"Bengaluru"`
@@ -50,6 +53,7 @@ type UpdateIndividualProfileRequest struct {
 
 	ExperienceLevel   *string   `json:"experience_level,omitempty" enum:"junior,mid,senior,lead" example:"senior"`
 	Availability      *string   `json:"availability,omitempty" enum:"full-time,part-time,contract" example:"full-time"`
+	HoursPerWeek      *int      `json:"hours_per_week,omitempty" minimum:"1" maximum:"168" example:"40"`
 	Skills            *[]string `json:"skills,omitempty" maxItems:"50" maxLength:"100"`
 	ToolsTechnologies *[]string `json:"tools_technologies,omitempty" maxItems:"50" maxLength:"100"`
 	ServiceCategories *[]string `json:"service_categories,omitempty" maxItems:"50" maxLength:"100"`
@@ -138,6 +142,7 @@ type PublicIndividualProfile struct {
 	FirstName         string   `json:"first_name" example:"John"`
 	LastName          string   `json:"last_name" example:"Doe"`
 	AvatarURL         string   `json:"avatar_url,omitempty"`
+	CoverURL          string   `json:"cover_url,omitempty"`
 	Bio               string   `json:"bio,omitempty"`
 	Country           string   `json:"country,omitempty"`
 	Headline          string   `json:"headline,omitempty"`
@@ -146,6 +151,7 @@ type PublicIndividualProfile struct {
 	PublicUrlSlug     string   `json:"public_url_slug" example:"john-doe"`
 	ExperienceLevel   string   `json:"experience_level,omitempty"`
 	Availability      string   `json:"availability,omitempty"`
+	HoursPerWeek      *int     `json:"hours_per_week,omitempty"`
 	Skills            []string `json:"skills,omitempty"`
 	ToolsTechnologies []string `json:"tools_technologies,omitempty"`
 	ServiceCategories []string `json:"service_categories,omitempty"`
@@ -296,6 +302,7 @@ type MyIndividualProfile struct {
 	DateOfBirth       string   `json:"date_of_birth,omitempty" example:"1990-01-15"`
 	Gender            string   `json:"gender,omitempty" example:"male"`
 	AvatarURL         string   `json:"avatar_url,omitempty"`
+	CoverURL          string   `json:"cover_url,omitempty"`
 	Bio               string   `json:"bio,omitempty"`
 	Country           string   `json:"country,omitempty"`
 	City              string   `json:"city,omitempty"`
@@ -305,6 +312,7 @@ type MyIndividualProfile struct {
 	CountryCode       string   `json:"country_code,omitempty"`
 	ExperienceLevel   string   `json:"experience_level,omitempty"`
 	Availability      string   `json:"availability,omitempty"`
+	HoursPerWeek      *int     `json:"hours_per_week,omitempty"`
 	Skills            []string `json:"skills,omitempty"`
 	ToolsTechnologies []string `json:"tools_technologies,omitempty"`
 	ServiceCategories []string `json:"service_categories,omitempty"`
@@ -384,6 +392,20 @@ type UploadAvatarOutput struct {
 	Body UploadAvatarResponse
 }
 
+type UploadCoverForm struct {
+	Cover huma.FormFile `form:"cover" required:"true"`
+}
+type UploadCoverInput struct {
+	RawBody huma.MultipartFormFiles[UploadCoverForm]
+}
+type UploadCoverResponse struct {
+	Message  string `json:"message"`
+	CoverURL string `json:"cover_url"`
+}
+type UploadCoverOutput struct {
+	Body UploadCoverResponse
+}
+
 type UploadLogoForm struct {
 	Logo huma.FormFile `form:"logo" required:"true"`
 }
@@ -400,6 +422,11 @@ type UploadLogoOutput struct {
 
 type DeleteAvatarInput struct{}
 type DeleteAvatarOutput struct {
+	Body MessageResponse
+}
+
+type DeleteCoverInput struct{}
+type DeleteCoverOutput struct {
 	Body MessageResponse
 }
 

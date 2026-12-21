@@ -20,7 +20,13 @@ type GetPrivacySettingsOutput struct {
 }
 
 type GetPrivacySettingsResponse struct {
-	ProfileVisibility string `json:"profile_visibility" required:"true" enum:"public,private" example:"public"`
+	ProfileVisibility           string `json:"profile_visibility" required:"true" enum:"public,private" example:"public"`
+	ShowEarnings                bool   `json:"show_earnings" example:"true"`
+	ShowReviewCount             bool   `json:"show_review_count" example:"true"`
+	ShowOnlineStatus            bool   `json:"show_online_status" example:"true"`
+	AppearInSearch              bool   `json:"appear_in_search" example:"true"`
+	AnalyticsUsageData          bool   `json:"analytics_usage_data" example:"true"`
+	PersonalisedRecommendations bool   `json:"personalised_recommendations" example:"true"`
 }
 
 type GetBillingSettingsInput struct{}
@@ -65,16 +71,29 @@ type GetNotificationsOutput struct {
 }
 
 type GetNotificationsResponse struct {
-	ProjectWork NotificationPreference `json:"project_work"`
-	Messages    NotificationPreference `json:"messages"`
-	Payments    NotificationPreference `json:"payments"`
-	Reviews     NotificationPreference `json:"reviews"`
-	Marketing   NotificationPreference `json:"marketing"`
+	NewProjectInvites   NotificationPreference `json:"new_project_invites"`
+	ProposalAccepted    NotificationPreference `json:"proposal_accepted"`
+	ProjectMilestones   NotificationPreference `json:"project_milestones"`
+	ContractSigned      NotificationPreference `json:"contract_signed"`
+	NewMessages         NotificationPreference `json:"new_messages"`
+	MessageMentions     NotificationPreference `json:"message_mentions"`
+	PaymentReceived     NotificationPreference `json:"payment_received"`
+	InvoiceReminders    NotificationPreference `json:"invoice_reminders"`
+	PayoutStatusUpdates NotificationPreference `json:"payout_status_updates"`
+	NewReviewReceived   NotificationPreference `json:"new_review_received"`
+	TrustPointsUpdates  NotificationPreference `json:"trust_points_updates"`
+	ProductUpdatesTips  NotificationPreference `json:"product_updates_tips"`
+	WeeklyDigest        NotificationPreference `json:"weekly_digest"`
 }
 
 type NotificationPreference struct {
 	Email bool `json:"email"`
 	Push  bool `json:"push"`
+}
+
+type NotificationPreferencePatch struct {
+	Email *bool `json:"email,omitempty" example:"true"`
+	Push  *bool `json:"push,omitempty" example:"true"`
 }
 
 type DeactivateAccountInput struct {
@@ -143,11 +162,64 @@ type UpdateAccountRequest struct {
 }
 
 type UpdateNotificationsRequest struct {
-	Preferences NotificationPreference `json:"preferences" required:"true"`
+	NewProjectInvites   *NotificationPreferencePatch `json:"new_project_invites,omitempty"`
+	ProposalAccepted    *NotificationPreferencePatch `json:"proposal_accepted,omitempty"`
+	ProjectMilestones   *NotificationPreferencePatch `json:"project_milestones,omitempty"`
+	ContractSigned      *NotificationPreferencePatch `json:"contract_signed,omitempty"`
+	NewMessages         *NotificationPreferencePatch `json:"new_messages,omitempty"`
+	MessageMentions     *NotificationPreferencePatch `json:"message_mentions,omitempty"`
+	PaymentReceived     *NotificationPreferencePatch `json:"payment_received,omitempty"`
+	InvoiceReminders    *NotificationPreferencePatch `json:"invoice_reminders,omitempty"`
+	PayoutStatusUpdates *NotificationPreferencePatch `json:"payout_status_updates,omitempty"`
+	NewReviewReceived   *NotificationPreferencePatch `json:"new_review_received,omitempty"`
+	TrustPointsUpdates  *NotificationPreferencePatch `json:"trust_points_updates,omitempty"`
+	ProductUpdatesTips  *NotificationPreferencePatch `json:"product_updates_tips,omitempty"`
+	WeeklyDigest        *NotificationPreferencePatch `json:"weekly_digest,omitempty"`
 }
 
 type UpdatePrivacyRequest struct {
-	ProfileVisibility string `json:"profile_visibility" required:"true" enum:"public,private" example:"public"`
+	ProfileVisibility           string `json:"profile_visibility,omitempty" enum:"public,private" example:"public"`
+	ShowEarnings                *bool  `json:"show_earnings,omitempty" example:"true"`
+	ShowReviewCount             *bool  `json:"show_review_count,omitempty" example:"true"`
+	ShowOnlineStatus            *bool  `json:"show_online_status,omitempty" example:"true"`
+	AppearInSearch              *bool  `json:"appear_in_search,omitempty" example:"true"`
+	AnalyticsUsageData          *bool  `json:"analytics_usage_data,omitempty" example:"true"`
+	PersonalisedRecommendations *bool  `json:"personalised_recommendations,omitempty" example:"true"`
+}
+
+type RequestEmailChangeRequest struct {
+	OldEmail string `json:"old_email" required:"true" minLength:"3" maxLength:"254" pattern:"^ *[a-zA-Z0-9]([a-zA-Z0-9._+-]*[a-zA-Z0-9])?@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.])+[a-zA-Z]{2,} *$" example:"aarav.sharma@example.in"`
+	NewEmail string `json:"new_email" required:"true" minLength:"3" maxLength:"254" pattern:"^ *[a-zA-Z0-9]([a-zA-Z0-9._+-]*[a-zA-Z0-9])?@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.])+[a-zA-Z]{2,} *$" example:"aarav.sharma@newdomain.in"`
+}
+
+type RequestEmailChangeInput struct {
+	Body RequestEmailChangeRequest
+}
+
+type RequestEmailChangeOutput struct {
+	Body SettingsUpdateResponse
+}
+
+type VerifyEmailChangeInput struct {
+	Token string `query:"token" required:"true" minLength:"10" maxLength:"4096" doc:"Email change verification token"`
+}
+
+type VerifyEmailChangeOutput struct {
+	Body SettingsUpdateResponse
+}
+
+type ExportPrivacyDataInput struct{}
+
+type ExportPrivacyDataOutput struct {
+	Body PrivacyExportResponse
+}
+
+type PrivacyExportResponse struct {
+	Message     string                 `json:"message,omitempty" example:"Data export generated successfully"`
+	ExportedAt  string                 `json:"exported_at"`
+	User        map[string]interface{} `json:"user"`
+	Profile     map[string]interface{} `json:"profile,omitempty"`
+	Preferences map[string]interface{} `json:"preferences,omitempty"`
 }
 
 type SettingsUpdateResponse struct {
