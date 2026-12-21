@@ -28,6 +28,7 @@ const dummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMy.MrqQKBrEmYq5YoZLxs6VJ1J7bDVU1Aa"
 type AuthService struct {
 	cfg              *config.Config
 	userRepo         authrepo.UserRepository
+	pendingRepo      *authrepo.PendingRegistrationRepository
 	verificationRepo *kycrepo.VerificationRepository
 	blacklistRepo    *authrepo.TokenBlacklistRepository
 	tfaRepo          authrepo.TwoFactorRepository
@@ -37,6 +38,7 @@ func NewAuthService(redisClient *redis.Client, cfg *config.Config) *AuthService 
 	return &AuthService{
 		cfg:              cfg,
 		userRepo:         authrepo.NewUserRepository(),
+		pendingRepo:      authrepo.NewPendingRegistrationRepository(redisClient),
 		verificationRepo: kycrepo.NewVerificationRepository(redisClient),
 		blacklistRepo:    authrepo.NewTokenBlacklistRepository(redisClient),
 		tfaRepo:          authrepo.NewTwoFactorRepository(),
@@ -65,39 +67,26 @@ func (s *AuthService) Register(req authdto.RegisterRequest, ipAddress string) er
 	if err != nil {
 		return err
 	}
-	user := &models.User{
-		FirstName:     req.FirstName,
-		LastName:      req.LastName,
-		Email:         req.Email,
-		PasswordHash:  hashedPassword,
-		Status:        models.StatusPendingVerification,
-		EmailVerified: false,
+
+	pending := &authrepo.PendingRegistration{
+		ID:           uuid.NewString(),
+		FirstName:    req.FirstName,
+		LastName:     req.LastName,
+		Email:        req.Email,
+		PasswordHash: hashedPassword,
 	}
 
-	err = s.userRepo.CreateUser(user)
-
-	if err != nil {
-		if utils.IsDuplicateKeyError(err) {
-			return errors.New("email already exists")
-		}
-		return errors.New("something went wrong please try again later")
-	}
-
-	// verification := &models.VerificationRecord{
-	// 	UserID: user.ID,
-	// 	Type:   "email",
-	// 	Status: "pending",
-	// }
-
-	// err = s.userRepo.CreateVerification(verification)
-	// if err != nil {
-	// 	return err
-	// }
-
-	err = s.SendVerificationEmail(user.ID.String(), user.Email)
+	token, err := kycsvc.GenerateVerificationToken(pending.ID)
 	if err != nil {
 		return err
 	}
+	pending.Token = token
+
+	if err := s.pendingRepo.Save(pending); err != nil {
+		return errors.New("something went wrong please try again later")
+	}
+
+	go s.sendWithRetry(pending.Email, token, pending.ID)
 
 	return nil
 }
@@ -162,6 +151,15 @@ func (s *AuthService) VerifyEmail(req authdto.VerifyEmailRequest, device, ipAddr
 			Message: "This verification link has already been used...",
 		}, "", nil
 	}
+
+	pending, err := s.pendingRepo.GetByToken(req.Token)
+	if err == nil {
+		return s.verifyPendingRegistration(req.Token, pending, device, ipAddress, userAgent)
+	}
+	if !errors.Is(err, authrepo.ErrPendingRegistrationNotFound) {
+		return nil, "", errors.New("invalid or expired verification link")
+	}
+
 	userID, err := s.verificationRepo.GetVerificationToken(req.Token)
 	if err != nil {
 		return nil, "", errors.New("invalid or expired verification link")
@@ -221,6 +219,10 @@ func (s *AuthService) VerifyEmail(req authdto.VerifyEmailRequest, device, ipAddr
 		}, "", nil
 	}
 
+	return s.issueVerificationSession(user.ID.String(), requiresAccountType, device, ipAddress, userAgent)
+}
+
+func (s *AuthService) issueVerificationSession(userID string, requiresAccountType bool, device, ipAddress, userAgent string) (*authdto.VerifyEmailResponse, string, error) {
 	refreshToken, err := utils.GenerateRefreshToken(userID)
 	if err != nil {
 		return &authdto.VerifyEmailResponse{
@@ -229,8 +231,16 @@ func (s *AuthService) VerifyEmail(req authdto.VerifyEmailRequest, device, ipAddr
 		}, "", nil
 	}
 
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return &authdto.VerifyEmailResponse{
+			Message:             "Email verified successfully. Please login to continue.",
+			RequiresAccountType: requiresAccountType,
+		}, "", nil
+	}
+
 	session := &models.UserSession{
-		UserID:       user.ID,
+		UserID:       userUUID,
 		RefreshToken: refreshToken,
 		Device:       device,
 		IPAddress:    ipAddress,
@@ -261,6 +271,48 @@ func (s *AuthService) VerifyEmail(req authdto.VerifyEmailRequest, device, ipAddr
 	}, refreshToken, nil
 }
 
+func (s *AuthService) verifyPendingRegistration(token string, pending *authrepo.PendingRegistration, device, ipAddress, userAgent string) (*authdto.VerifyEmailResponse, string, error) {
+	user := &models.User{
+		FirstName:     pending.FirstName,
+		LastName:      pending.LastName,
+		Email:         pending.Email,
+		PasswordHash:  pending.PasswordHash,
+		Status:        models.StatusActive,
+		EmailVerified: true,
+	}
+
+	err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
+		if err := txRepo.CreateUser(user); err != nil {
+			return err
+		}
+		return txRepo.AddUserPoints(user.ID.String(), 10)
+	})
+	if err != nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) || utils.IsDuplicateKeyError(err) {
+			existingUser, getErr := s.userRepo.GetUserByEmail(pending.Email)
+			if getErr == nil && existingUser.EmailVerified {
+				_ = s.verificationRepo.SaveConsumedVerificationToken(token, existingUser.ID.String())
+				_ = s.pendingRepo.Delete(token)
+				return &authdto.VerifyEmailResponse{
+					Message:             "Email already verified. Please login to continue.",
+					RequiresAccountType: existingUser.AccountType == nil || *existingUser.AccountType == "",
+				}, "", nil
+			}
+			if getErr == nil {
+				return nil, "", errors.New("email already exists")
+			}
+		}
+		return nil, "", err
+	}
+
+	userID := user.ID.String()
+	_ = s.verificationRepo.SaveConsumedVerificationToken(token, userID)
+	_ = s.pendingRepo.Delete(token)
+
+	requiresAccountType := user.AccountType == nil || *user.AccountType == ""
+	return s.issueVerificationSession(userID, requiresAccountType, device, ipAddress, userAgent)
+}
+
 func (s *AuthService) ResendVerificationEmail(req authdto.ResendVerificationRequest) error {
 	req.Email = utils.NormalizeEmail(req.Email)
 
@@ -277,17 +329,36 @@ func (s *AuthService) ResendVerificationEmail(req authdto.ResendVerificationRequ
 	}
 
 	user, err := s.userRepo.GetUserByEmail(req.Email)
+	if err == nil {
+		if user.EmailVerified {
+			log.Printf("ResendVerification: already verified: %s", req.Email)
+			return nil
+		}
+		return s.SendVerificationEmail(user.ID.String(), user.Email)
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		log.Printf("ResendVerification: email lookup error: %s", req.Email)
+		return nil
+	}
+
+	pending, err := s.pendingRepo.GetByEmail(req.Email)
 	if err != nil {
 		log.Printf("ResendVerification: email not found: %s", req.Email)
 		return nil
 	}
 
-	if user.EmailVerified {
-		log.Printf("ResendVerification: already verified: %s", req.Email)
-		return nil
+	token, err := kycsvc.GenerateVerificationToken(pending.ID)
+	if err != nil {
+		return err
+	}
+	pending.Token = token
+	if err := s.pendingRepo.Save(pending); err != nil {
+		return err
 	}
 
-	return s.SendVerificationEmail(user.ID.String(), user.Email)
+	go s.sendWithRetry(pending.Email, token, pending.ID)
+
+	return nil
 }
 
 // ---------- Login rate limiting (H1) ----------
@@ -384,6 +455,17 @@ func (s *AuthService) clearFailedLogins(email, ip string) {
 	_ = s.verificationRepo.Redis.Del(context.Background(), loginAttemptKey(email, ip)).Err()
 }
 
+func (s *AuthService) resendPendingVerificationIfPasswordMatches(email, password string) {
+	pending, err := s.pendingRepo.GetByEmail(email)
+	if err != nil {
+		return
+	}
+	if !utils.CheckPassword(password, pending.PasswordHash) {
+		return
+	}
+	_ = s.ResendVerificationEmail(authdto.ResendVerificationRequest{Email: email})
+}
+
 func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAgent string) (*authdto.LoginResponse, string, error) {
 	req.Email = utils.NormalizeEmail(req.Email)
 
@@ -396,6 +478,7 @@ func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAge
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// Perform a dummy password check to mitigate timing attacks
 			utils.CheckPassword(req.Password, dummyHash)
+			s.resendPendingVerificationIfPasswordMatches(req.Email, req.Password)
 			s.recordFailedLogin(req.Email, ipAddress)
 			return nil, "", errors.New("invalid email or password")
 		}

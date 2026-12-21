@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,13 +17,10 @@ import (
 	"time"
 
 	"techguild-backend/config"
-	"techguild-backend/database/postgres"
 	"techguild-backend/models"
 	"techguild-backend/utils"
 
-	"github.com/google/uuid"
 	gonanoid "github.com/matoous/go-nanoid/v2"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -47,30 +43,6 @@ func NewProfileService(cfg *config.Config) *ProfileService {
 	}
 }
 
-// revokeSessionsInRedis marks sessions as revoked so middleware rejects their
-// access tokens immediately. Key/value/TTL match auth_service.go.
-func revokeSessionsInRedis(ids []uuid.UUID) {
-	if postgres.RedisDB == nil {
-		return
-	}
-	for _, id := range ids {
-		if err := postgres.RedisDB.Set(context.Background(), "session_revoked:"+id.String(), "1", utils.AccessTokenTTL).Err(); err != nil {
-			log.Printf("profile: failed to set session_revoked for session=%s: %v", id, err)
-		}
-	}
-}
-
-// revokeUserInRedis invalidates every access token issued before now for the
-// user. middleware/auth.go compares this timestamp against claims.IssuedAt.
-func revokeUserInRedis(userID string) {
-	if postgres.RedisDB == nil {
-		return
-	}
-	if err := postgres.RedisDB.Set(context.Background(), "user_revoked_before:"+userID, time.Now().Unix(), utils.AccessTokenTTL).Err(); err != nil {
-		log.Printf("profile: failed to set user_revoked_before for user=%s: %v", userID, err)
-	}
-}
-
 // ================= INDIVIDUAL =================
 func (s *ProfileService) CreateIndividualProfile(userID string, req profiledto.CreateIndividualProfileRequest) (string, error) {
 	user, err := s.userRepo.GetUserByID(userID)
@@ -90,6 +62,15 @@ func (s *ProfileService) CreateIndividualProfile(userID string, req profiledto.C
 		return "", err
 	}
 
+	req.LinkedinURL = strings.TrimSpace(req.LinkedinURL)
+	if req.LinkedinURL == "" {
+		return "", fmt.Errorf("%w: linkedin_url is required to create a profile", apperrors.ErrValidation)
+	}
+	req.ResumeURL = strings.TrimSpace(req.ResumeURL)
+	if req.ResumeURL == "" {
+		return "", fmt.Errorf("%w: resume_url is required to create a profile", apperrors.ErrValidation)
+	}
+
 	profile := &models.IndividualProfile{UserID: user.ID, ProfileVisibility: "public"}
 	profile.Phone = utils.NormalizeOptionalPhone(req.Phone)
 
@@ -101,18 +82,20 @@ func (s *ProfileService) CreateIndividualProfile(userID string, req profiledto.C
 		Bio:               req.Bio,
 		ExperienceLevel:   req.ExperienceLevel,
 		Availability:      req.Availability,
+		HoursPerWeek:      req.HoursPerWeek,
 		Skills:            req.Skills,
 		ToolsTechnologies: req.ToolsTechnologies,
 		ServiceCategories: req.ServiceCategories,
 		PortfolioURL:      req.PortfolioURL,
 		AvatarURL:         req.AvatarURL,
+		CoverURL:          req.CoverURL,
 		GithubURL:         req.GithubURL,
-		LinkedinURL:       req.LinkedinURL,
+		LinkedinURL:       &req.LinkedinURL,
 		DateOfBirth:       req.DateOfBirth,
 		Gender:            req.Gender,
 		PreferredLanguage: req.PreferredLanguage,
 		TermsConfirmed:    req.TermsConfirmed,
-		ResumeURL:         req.ResumeURL,
+		ResumeURL:         &req.ResumeURL,
 	}); err != nil {
 		return "", err
 	}
@@ -201,6 +184,9 @@ func applyIndividualFields(profile *models.IndividualProfile, req profiledto.Upd
 	if req.AvatarURL != nil {
 		profile.AvatarURL = *req.AvatarURL
 	}
+	if req.CoverURL != nil {
+		profile.CoverURL = *req.CoverURL
+	}
 	if req.Bio != nil {
 		profile.Bio = *req.Bio
 	}
@@ -224,6 +210,9 @@ func applyIndividualFields(profile *models.IndividualProfile, req profiledto.Upd
 	}
 	if req.Availability != nil {
 		profile.Availability = *req.Availability
+	}
+	if req.HoursPerWeek != nil {
+		profile.HoursPerWeek = req.HoursPerWeek
 	}
 	if req.Skills != nil {
 		profile.Skills = *req.Skills
@@ -694,6 +683,7 @@ func (s *ProfileService) buildMyIndividualProfile(profile *models.IndividualProf
 		DateOfBirth:       formatDate(profile.DateOfBirth),
 		Gender:            string(profile.Gender),
 		AvatarURL:         profile.AvatarURL,
+		CoverURL:          profile.CoverURL,
 		Bio:               profile.Bio,
 		Country:           profile.Country,
 		City:              profile.City,
@@ -703,6 +693,7 @@ func (s *ProfileService) buildMyIndividualProfile(profile *models.IndividualProf
 		CountryCode:       profile.CountryCode,
 		ExperienceLevel:   profile.ExperienceLevel,
 		Availability:      profile.Availability,
+		HoursPerWeek:      profile.HoursPerWeek,
 		Skills:            profile.Skills,
 		ToolsTechnologies: profile.ToolsTechnologies,
 		ServiceCategories: profile.ServiceCategories,
@@ -791,6 +782,36 @@ func (s *ProfileService) DeleteAvatar(userID string) error {
 	}
 
 	profile.AvatarURL = ""
+	return s.userRepo.UpdateIndividualProfile(profile)
+}
+
+func (s *ProfileService) DeleteCover(userID string) error {
+	user, err := s.userRepo.GetUserByID(userID)
+	if err != nil {
+		return apperrors.ErrUserNotFound
+	}
+	if user.AccountType == nil || *user.AccountType != models.AccountTypeIndividual {
+		return apperrors.ErrForbidden
+	}
+
+	profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return apperrors.ErrProfileNotFound
+		}
+		return err
+	}
+
+	if profile.CoverURL == "" {
+		return apperrors.ErrNothingToDelete
+	}
+
+	publicID := appcloudinary.ExtractCloudinaryPublicID(profile.CoverURL)
+	if publicID != "" {
+		_ = cloudinaryDeleteFunc(publicID, "image")
+	}
+
+	profile.CoverURL = ""
 	return s.userRepo.UpdateIndividualProfile(profile)
 }
 
@@ -932,6 +953,7 @@ func (s *ProfileService) buildIndividualPublicProfileResponse(profile *models.In
 		FirstName:         user.FirstName,
 		LastName:          user.LastName,
 		AvatarURL:         profile.AvatarURL,
+		CoverURL:          profile.CoverURL,
 		Bio:               profile.Bio,
 		Country:           profile.Country,
 		Headline:          profile.Headline,
@@ -940,6 +962,7 @@ func (s *ProfileService) buildIndividualPublicProfileResponse(profile *models.In
 		PublicUrlSlug:     profile.PublicUrlSlug,
 		ExperienceLevel:   profile.ExperienceLevel,
 		Availability:      profile.Availability,
+		HoursPerWeek:      profile.HoursPerWeek,
 		Skills:            profile.Skills,
 		ToolsTechnologies: profile.ToolsTechnologies,
 		ServiceCategories: profile.ServiceCategories,
@@ -1170,448 +1193,6 @@ func (s *ProfileService) isSlugTaken(slug string) (bool, error) {
 	return false, nil
 }
 
-func (s *ProfileService) UpdateAccountSettings(userID string, req profiledto.UpdateAccountRequest, currentSessionID uuid.UUID) error {
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	if req.NewPassword == "" {
-		return s.userRepo.UpdateUser(user)
-	}
-
-	if user.PasswordHash == "" {
-		return apperrors.ErrPasswordNotSet
-	}
-	if !utils.CheckPassword(req.Password, user.PasswordHash) {
-		return apperrors.ErrInvalidPassword
-	}
-	// bcrypt silently truncates at 72 bytes; Huma's maxLength counts runes, so
-	// enforce the byte limit here as well.
-	if len(req.NewPassword) > 72 || len(req.ConfirmPassword) > 72 {
-		return fmt.Errorf("%w: password must be at most 72 bytes", apperrors.ErrValidation)
-	}
-	if req.NewPassword != req.ConfirmPassword {
-		return fmt.Errorf("%w: new password and confirm password do not match", apperrors.ErrValidation)
-	}
-	if req.Password == req.NewPassword {
-		return fmt.Errorf("%w: new password must be different from current password", apperrors.ErrValidation)
-	}
-	hashed, err := utils.HashPassword(req.NewPassword)
-	if err != nil {
-		log.Printf("UpdateAccountSettings: failed to hash password user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-	user.PasswordHash = hashed
-
-	// Same convention as ChangePassword: the current session survives, every
-	// other session is revoked in the DB and marked in Redis immediately.
-	var revoked []uuid.UUID
-	if err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
-		sessions, err := txRepo.GetSessionsByUserID(userID)
-		if err != nil {
-			return err
-		}
-		for _, session := range sessions {
-			if session.ID != currentSessionID {
-				revoked = append(revoked, session.ID)
-			}
-		}
-		if err := txRepo.UpdateUser(user); err != nil {
-			return err
-		}
-		return txRepo.RevokeOtherSessions(userID, currentSessionID)
-	}); err != nil {
-		log.Printf("UpdateAccountSettings: transaction failed user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-
-	revokeSessionsInRedis(revoked)
-	return nil
-}
-
-func (s *ProfileService) UpdateNotifications(userID string, req profiledto.UpdateNotificationsRequest) error {
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	b, err := json.Marshal(req.Preferences)
-	if err != nil {
-		log.Printf("UpdateNotifications: marshal failed user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-	user.NotificationPreferences = datatypes.JSON(b)
-
-	return s.userRepo.UpdateUser(user)
-}
-
-func (s *ProfileService) UpdatePrivacySettings(userID string, req profiledto.UpdatePrivacyRequest) error {
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	if user.AccountType == nil {
-		return apperrors.ErrAccountTypeNotSet
-	}
-
-	switch *user.AccountType {
-	case models.AccountTypeIndividual:
-		profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return apperrors.ErrProfileNotFound
-			}
-			log.Printf("UpdatePrivacySettings: failed to fetch individual profile for user=%s: %v", userID, err)
-			return apperrors.ErrInternal
-		}
-		profile.ProfileVisibility = req.ProfileVisibility
-		if err := s.userRepo.UpdateIndividualProfile(profile); err != nil {
-			log.Printf("UpdatePrivacySettings: failed to save individual profile for user=%s: %v", userID, err)
-			return apperrors.ErrInternal
-		}
-
-	case models.AccountTypeAgencyAdmin:
-		profile, err := s.userRepo.GetAgencyProfileByUserID(userID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return apperrors.ErrProfileNotFound
-			}
-			log.Printf("UpdatePrivacySettings: failed to fetch agency profile for user=%s: %v", userID, err)
-			return apperrors.ErrInternal
-		}
-		profile.ProfileVisibility = req.ProfileVisibility
-		if err := s.userRepo.UpdateAgencyProfile(profile); err != nil {
-			log.Printf("UpdatePrivacySettings: failed to save agency profile for user=%s: %v", userID, err)
-			return apperrors.ErrInternal
-		}
-
-	case models.AccountTypeClientAdmin:
-		profile, err := s.userRepo.GetClientProfileByUserID(userID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return apperrors.ErrProfileNotFound
-			}
-			log.Printf("UpdatePrivacySettings: failed to fetch client profile for user=%s: %v", userID, err)
-			return apperrors.ErrInternal
-		}
-		profile.ProfileVisibility = req.ProfileVisibility
-		if err := s.userRepo.UpdateClientProfile(profile); err != nil {
-			log.Printf("UpdatePrivacySettings: failed to save client profile for user=%s: %v", userID, err)
-			return apperrors.ErrInternal
-		}
-	default:
-		return apperrors.ErrInvalidAccountType
-	}
-
-	pref := map[string]interface{}{"profile_visibility": req.ProfileVisibility}
-	b, err := json.Marshal(pref)
-	if err != nil {
-		log.Printf("UpdatePrivacySettings: marshal failed user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-	user.PrivacySettings = datatypes.JSON(b)
-	return s.userRepo.UpdateUser(user)
-}
-
-func (s *ProfileService) GetAccountSettings(userID string) (*profiledto.GetAccountSettingsResponse, error) {
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return nil, apperrors.ErrUserNotFound
-	}
-
-	return &profiledto.GetAccountSettingsResponse{
-		Email:         user.Email,
-		EmailVerified: user.EmailVerified,
-	}, nil
-}
-
-func (s *ProfileService) GetPrivacySettings(userID string) (*profiledto.GetPrivacySettingsResponse, error) {
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return nil, apperrors.ErrUserNotFound
-	}
-
-	if user.AccountType == nil {
-		return nil, apperrors.ErrAccountTypeNotSet
-	}
-
-	var visibility string
-
-	switch *user.AccountType {
-	case models.AccountTypeIndividual:
-		profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, apperrors.ErrProfileNotFound
-			}
-			log.Printf("GetPrivacySettings: failed to fetch individual profile for user=%s: %v", userID, err)
-			return nil, apperrors.ErrInternal
-		}
-		visibility = profile.ProfileVisibility
-
-	case models.AccountTypeAgencyAdmin:
-		profile, err := s.userRepo.GetAgencyProfileByUserID(userID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, apperrors.ErrProfileNotFound
-			}
-			log.Printf("GetPrivacySettings: failed to fetch agency profile for user=%s: %v", userID, err)
-			return nil, apperrors.ErrInternal
-		}
-		visibility = profile.ProfileVisibility
-
-	case models.AccountTypeClientAdmin:
-		profile, err := s.userRepo.GetClientProfileByUserID(userID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, apperrors.ErrProfileNotFound
-			}
-			log.Printf("GetPrivacySettings: failed to fetch client profile for user=%s: %v", userID, err)
-			return nil, apperrors.ErrInternal
-		}
-		visibility = profile.ProfileVisibility
-
-	default:
-		return nil, apperrors.ErrInvalidAccountType
-	}
-	return &profiledto.GetPrivacySettingsResponse{
-		ProfileVisibility: visibility,
-	}, nil
-}
-
-func (s *ProfileService) DeactivateAccount(userID string, req profiledto.DeactivateAccountRequest) error {
-	if !req.Confirmation {
-		return fmt.Errorf("%w: confirmation must be true", apperrors.ErrValidation)
-	}
-
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	if err := requireReauthForSensitiveAction(user, req.Password); err != nil {
-		return err
-	}
-
-	user.Status = models.StatusDeactivated
-	deletionDate := time.Now().Add(30 * 24 * time.Hour)
-	user.ScheduledDeletionDate = &deletionDate
-
-	if err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
-		if err := txRepo.UpdateUser(user); err != nil {
-			return err
-		}
-		return txRepo.RevokeAllSessions(userID)
-	}); err != nil {
-		log.Printf("DeactivateAccount: transaction failed user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-
-	revokeUserInRedis(userID)
-	return nil
-}
-
-func (s *ProfileService) GetSessions(
-	userID string,
-	currentSessionID uuid.UUID,
-) (*profiledto.GetSessionsResponse, error) {
-
-	_, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return nil, apperrors.ErrUserNotFound
-	}
-
-	sessions, err := s.userRepo.GetSessionsByUserID(userID)
-	if err != nil {
-		log.Printf(
-			"GetSessions: failed to fetch sessions for user=%s: %v",
-			userID,
-			err,
-		)
-		return nil, apperrors.ErrInternal
-	}
-
-	response := &profiledto.GetSessionsResponse{
-		Sessions: make([]profiledto.SessionResponse, 0, len(sessions)),
-	}
-
-	for _, session := range sessions {
-		response.Sessions = append(response.Sessions, profiledto.SessionResponse{
-			ID:           session.ID.String(),
-			Device:       session.Device,
-			IPAddress:    session.IPAddress,
-			UserAgent:    session.UserAgent,
-			LastActiveAt: session.UpdatedAt,
-			CreatedAt:    session.CreatedAt,
-			IsCurrent:    session.ID == currentSessionID,
-		})
-	}
-
-	return response, nil
-}
-
-func (s *ProfileService) RevokeSession(userID string, sessionID string) error {
-	_, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	sessionUUID, err := uuid.Parse(sessionID)
-	if err != nil {
-		return apperrors.ErrValidation
-	}
-
-	session, err := s.userRepo.GetSessionByID(sessionUUID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return apperrors.ErrSessionNotFound
-		}
-
-		return apperrors.ErrInternal
-	}
-
-	if session.UserID.String() != userID {
-		return apperrors.ErrSessionNotFound
-	}
-
-	if err := s.userRepo.RevokeSessionByID(sessionUUID); err != nil {
-		log.Printf(
-			"RevokeSession: failed to revoke session=%s user=%s: %v",
-			sessionID,
-			userID,
-			err,
-		)
-		return apperrors.ErrInternal
-	}
-
-	revokeSessionsInRedis([]uuid.UUID{sessionUUID})
-	return nil
-}
-
-func (s *ProfileService) SignOutOtherSessions(userID string, currentSessionID uuid.UUID) error {
-	_, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	sessions, err := s.userRepo.GetSessionsByUserID(userID)
-	if err != nil {
-		log.Printf("SignOutOtherSessions: failed to list sessions user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-	var revoked []uuid.UUID
-	for _, session := range sessions {
-		if session.ID != currentSessionID {
-			revoked = append(revoked, session.ID)
-		}
-	}
-
-	if err := s.userRepo.RevokeOtherSessions(userID, currentSessionID); err != nil {
-		log.Printf("SignOutOtherSessions: failed for user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-
-	revokeSessionsInRedis(revoked)
-	return nil
-}
-
-func (s *ProfileService) DeleteAccountPermanently(userID string, password string) error {
-	user, err := s.userRepo.GetUserByID(userID)
-	if err != nil {
-		return apperrors.ErrUserNotFound
-	}
-
-	if err := requireReauthForSensitiveAction(user, password); err != nil {
-		return err
-	}
-
-	// PROFILE-101: purge the profile's Cloudinary assets and profile row before
-	// the user row is deleted, mirroring the scheduled-deletion cleanup in
-	// jobs/cleanup_job.go so both deletion paths behave the same.
-	s.purgeDeletedAccountProfile(user)
-
-	if err := s.userRepo.WithTransaction(func(txRepo authrepo.UserRepository) error {
-		if err := txRepo.RevokeAllSessions(userID); err != nil {
-			return err
-		}
-		return txRepo.DeleteUser(userID)
-	}); err != nil {
-		log.Printf("DeleteAccountPermanently: transaction failed user=%s: %v", userID, err)
-		return apperrors.ErrInternal
-	}
-
-	revokeUserInRedis(userID)
-	return nil
-}
-
-// requireReauthForSensitiveAction enforces re-authentication before a destructive
-// account action. Password accounts must present their password; OAuth-only
-// accounts (no password hash) are allowed through on the strength of their
-// authenticated OAuth session, which the controller has already verified belongs
-// to this user. Any other empty-password account is refused.
-func requireReauthForSensitiveAction(user *models.User, password string) error {
-	if user.PasswordHash != "" {
-		if !utils.CheckPassword(password, user.PasswordHash) {
-			return apperrors.ErrInvalidPassword
-		}
-		return nil
-	}
-	if user.OAuthProvider != nil && *user.OAuthProvider != "" &&
-		user.OAuthID != nil && *user.OAuthID != "" {
-		return nil
-	}
-	return apperrors.ErrPasswordNotSet
-}
-
-// purgeDeletedAccountProfile removes the Cloudinary assets referenced by the
-// user's profile and hard-deletes the profile row. Assets are deleted with the
-// same resource type they were uploaded with (avatar/logo "image", resume
-// "raw"). Best-effort: a Cloudinary failure must not block the deletion.
-func (s *ProfileService) purgeDeletedAccountProfile(user *models.User) {
-	if user == nil || user.AccountType == nil {
-		return
-	}
-
-	userID := user.ID.String()
-
-	switch *user.AccountType {
-	case models.AccountTypeIndividual:
-		profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
-		if err != nil {
-			return
-		}
-		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.AvatarURL); publicID != "" {
-			_ = cloudinaryDeleteFunc(publicID, "image")
-		}
-		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.ResumeURL); publicID != "" {
-			_ = cloudinaryDeleteFunc(publicID, "raw")
-		}
-		postgres.DB.Unscoped().Delete(profile)
-
-	case models.AccountTypeAgencyAdmin:
-		profile, err := s.userRepo.GetAgencyProfileByUserID(userID)
-		if err != nil {
-			return
-		}
-		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.LogoURL); publicID != "" {
-			_ = cloudinaryDeleteFunc(publicID, "image")
-		}
-		postgres.DB.Unscoped().Delete(profile)
-
-	case models.AccountTypeClientAdmin:
-		profile, err := s.userRepo.GetClientProfileByUserID(userID)
-		if err != nil {
-			return
-		}
-		if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.LogoURL); publicID != "" {
-			_ = cloudinaryDeleteFunc(publicID, "image")
-		}
-		postgres.DB.Unscoped().Delete(profile)
-	}
-}
-
 // ================= UPLOAD + SAVE (ATOMIC) =================
 
 // UploadAndSaveAvatar uploads to Cloudinary AND persists URL to profile.
@@ -1651,6 +1232,44 @@ func (s *ProfileService) UploadAndSaveAvatar(userID string, file multipart.File,
 	if oldURL != "" && oldURL != newURL {
 		if oldID := appcloudinary.ExtractCloudinaryPublicID(oldURL); oldID != "" {
 			_ = cloudinary.DeleteFromCloudinary(oldID, "image")
+		}
+	}
+
+	return newURL, nil
+}
+
+func (s *ProfileService) UploadAndSaveCover(userID string, file multipart.File, filename string) (string, error) {
+	profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", apperrors.ErrProfileNotFound
+		}
+		return "", apperrors.ErrInternal
+	}
+
+	newURL, err := cloudinary.UploadImageToCloudinary(file, filename)
+	if err != nil {
+		if errors.Is(err, apperrors.ErrInvalidFileType) {
+			return "", fmt.Errorf("%w: %v", apperrors.ErrValidation, err)
+		}
+		log.Printf("UploadAndSaveCover: cloudinary upload failed for user=%s: %v", userID, err)
+		return "", fmt.Errorf("%w: failed to upload cover", apperrors.ErrInternal)
+	}
+
+	oldURL := profile.CoverURL
+	profile.CoverURL = newURL
+
+	if err := s.userRepo.UpdateIndividualProfile(profile); err != nil {
+		if publicID := appcloudinary.ExtractCloudinaryPublicID(newURL); publicID != "" {
+			_ = cloudinaryDeleteFunc(publicID, "image")
+		}
+		log.Printf("UploadAndSaveCover: db save failed for user=%s: %v", userID, err)
+		return "", apperrors.ErrInternal
+	}
+
+	if oldURL != "" && oldURL != newURL {
+		if oldID := appcloudinary.ExtractCloudinaryPublicID(oldURL); oldID != "" {
+			_ = cloudinaryDeleteFunc(oldID, "image")
 		}
 	}
 

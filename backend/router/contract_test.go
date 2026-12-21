@@ -224,6 +224,7 @@ var bodylessOps = map[string]struct{}{
 	"2fa-setup":                         {},
 	"like-guildhall-post":               {},
 	"export-profile":                    {},
+	"export-privacy-data":               {},
 	"accept-invitation":                 {},
 	"submit-verification":               {},
 	"set-primary-client-payment-method": {},

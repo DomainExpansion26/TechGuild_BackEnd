@@ -229,6 +229,37 @@ func (c *ProfileController) UploadAvatarHandler(ctx context.Context, input *prof
 	}, nil
 }
 
+func (c *ProfileController) UploadCoverHandler(ctx context.Context, input *profiledto.UploadCoverInput) (*profiledto.UploadCoverOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	form := input.RawBody.Data()
+	file := form.Cover
+
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+		return nil, huma.Error400BadRequest("only JPG, PNG, and WebP images are allowed")
+	}
+
+	if file.Size > utils.MaxUploadBytes {
+		return nil, huma.Error400BadRequest("file size exceeds 2MB limit")
+	}
+
+	filename := fmt.Sprintf("%s-cover-%d", userID, time.Now().Unix())
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	fileURL, err := profileService.UploadAndSaveCover(userID, file, filename)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UploadCoverOutput{
+		Body: profiledto.UploadCoverResponse{Message: "cover uploaded successfully", CoverURL: fileURL},
+	}, nil
+}
+
 // ---------- UploadLogo ----------
 func (c *ProfileController) UploadLogoHandler(ctx context.Context, input *profiledto.UploadLogoInput) (*profiledto.UploadLogoOutput, error) {
 	userID, err := utils.GetUserIDFromHumaContext(ctx)
@@ -276,6 +307,22 @@ func (c *ProfileController) DeleteAvatarHandler(ctx context.Context, input *prof
 
 	return &profiledto.DeleteAvatarOutput{
 		Body: profiledto.MessageResponse{Message: "avatar deleted successfully"},
+	}, nil
+}
+
+func (c *ProfileController) DeleteCoverHandler(ctx context.Context, input *profiledto.DeleteCoverInput) (*profiledto.DeleteCoverOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.DeleteCover(userID); err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.DeleteCoverOutput{
+		Body: profiledto.MessageResponse{Message: "cover deleted successfully"},
 	}, nil
 }
 

@@ -163,6 +163,35 @@ func SendVerificationEmail(cfg *config.Config, toEmail string, token string) err
 	return sendEmail(cfg, toEmail, "Verify your TechGuild Email", body)
 }
 
+func SendEmailChangeVerificationEmail(cfg *config.Config, toEmail string, token string) error {
+	frontendURL := strings.TrimRight(cfg.FrontendURL, "/")
+	verificationURL := fmt.Sprintf(
+		"%s/settings/account/email/verify?token=%s",
+		frontendURL,
+		url.QueryEscape(token),
+	)
+
+	body := fmt.Sprintf(`
+		<html>
+		<body style="font-family: Arial, sans-serif;">
+			<h2>Verify Your New Email Address</h2>
+			<p>You requested to change the email address on your TechGuild account.</p>
+			<p>Please click the button below to confirm your new email address.</p>
+			<a href="%s"
+			style="background:#2563eb;color:white;padding:12px 20px;text-decoration:none;border-radius:6px;">
+				Verify New Email
+			</a>
+			<br><br>
+			<p>If you did not request this change, you can safely ignore this email.</p>
+			<br>
+			<p>Regards,<br>TechGuild Team</p>
+		</body>
+		</html>
+	`, verificationURL)
+
+	return sendEmail(cfg, toEmail, "Verify your new TechGuild Email", body)
+}
+
 func SendResetPasswordEmail(cfg *config.Config, toEmail string, token string) error {
 	frontendURL := strings.TrimRight(cfg.FrontendURL, "/")
 	resetLink := fmt.Sprintf("%s/reset-password?token=%s", frontendURL, url.QueryEscape(token))
