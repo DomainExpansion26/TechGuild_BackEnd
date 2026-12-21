@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	profiledto "techguild-backend/modules/profile/dto"
 	profilesvc "techguild-backend/modules/profile/service"
 
+	"techguild-backend/apperrors"
 	"techguild-backend/config"
 	"techguild-backend/utils"
 
@@ -59,12 +61,70 @@ func (c *SettingsController) UpdateAccountSettingsHandler(ctx context.Context, i
 	}, nil
 }
 
+func (c *SettingsController) RequestEmailChangeHandler(ctx context.Context, input *profiledto.RequestEmailChangeInput) (*profiledto.RequestEmailChangeOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	ip, _ := utils.GetClientIPFromContext(ctx)
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.RequestEmailChange(userID, input.Body, ip); err != nil {
+		if errors.Is(err, apperrors.ErrRateLimited) || errors.Is(err, apperrors.ErrTooManyFailedAttempts) {
+			return nil, huma.Error429TooManyRequests(err.Error())
+		}
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.RequestEmailChangeOutput{
+		Body: profiledto.SettingsUpdateResponse{
+			Message: "Verification email sent to new address",
+		},
+	}, nil
+}
+
+func (c *SettingsController) VerifyEmailChangeHandler(ctx context.Context, input *profiledto.VerifyEmailChangeInput) (*profiledto.VerifyEmailChangeOutput, error) {
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.VerifyEmailChange(input.Token); err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.VerifyEmailChangeOutput{
+		Body: profiledto.SettingsUpdateResponse{
+			Message: "Email changed successfully",
+		},
+	}, nil
+}
+
 func (c *SettingsController) GetNotificationsHandler(ctx context.Context, input *profiledto.GetNotificationsInput) (*profiledto.GetNotificationsOutput, error) {
-	return nil, huma.Error501NotImplemented("Notifications settings are not implemented yet")
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	settings, err := profileService.GetNotifications(userID)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.GetNotificationsOutput{Body: *settings}, nil
 }
 
 func (c *SettingsController) UpdateNotificationsHandler(ctx context.Context, input *profiledto.UpdateNotificationsInput) (*profiledto.UpdateNotificationsOutput, error) {
-	return nil, huma.Error501NotImplemented("Notifications settings are not implemented yet")
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	if err := profileService.UpdateNotifications(userID, input.Body); err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UpdateNotificationsOutput{
+		Body: profiledto.SettingsUpdateResponse{Message: "notification settings updated successfully"},
+	}, nil
 }
 
 func (c *SettingsController) GetPrivacySettingsHandler(ctx context.Context, input *profiledto.GetPrivacySettingsInput) (*profiledto.GetPrivacySettingsOutput, error) {
@@ -92,6 +152,21 @@ func (c *SettingsController) UpdatePrivacySettingsHandler(ctx context.Context, i
 	}
 
 	return &profiledto.UpdatePrivacyOutput{Body: profiledto.SettingsUpdateResponse{Message: "privacy settings updated successfully"}}, nil
+}
+
+func (c *SettingsController) ExportPrivacyDataHandler(ctx context.Context, input *profiledto.ExportPrivacyDataInput) (*profiledto.ExportPrivacyDataOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	exportData, err := profileService.ExportAccountData(userID)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.ExportPrivacyDataOutput{Body: *exportData}, nil
 }
 
 func (c *SettingsController) GetBillingSettingsHandler(ctx context.Context, input *profiledto.GetBillingSettingsInput) (*profiledto.GetBillingSettingsOutput, error) {

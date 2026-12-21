@@ -75,6 +75,8 @@ CLAUDE.md
 *~
 .DS_Store
 Thumbs.db
+postman
+.postman
 
 # ==========================================
 # Logs, Temp & Backups

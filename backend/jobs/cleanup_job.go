@@ -80,6 +80,14 @@ func runCleanup() {
 							)
 						}
 
+						// Delete Cover
+						if publicID := appcloudinary.ExtractCloudinaryPublicID(profile.CoverURL); publicID != "" {
+							_ = cloudinaryDeleteFunc(
+								publicID,
+								"image",
+							)
+						}
+
 						// Delete Resume (uploaded as a raw asset by
 						// UploadPDFToCloudinary — PROFILE-101: deleting it as
 						// "image" silently failed and left the file behind).

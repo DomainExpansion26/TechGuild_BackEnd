@@ -25,6 +25,7 @@ type IndividualProfile struct {
 	DateOfBirth       *time.Time
 	Gender            Gender `gorm:"size:20"`
 	AvatarURL         string `gorm:"type:varchar(2048)"`
+	CoverURL          string `gorm:"type:varchar(2048)"`
 	Bio               string `gorm:"type:text"`
 	Country           string
 	State             string
@@ -37,6 +38,7 @@ type IndividualProfile struct {
 
 	ExperienceLevel string `gorm:"type:varchar(50)"`
 	Availability    string `gorm:"type:varchar(50)"`
+	HoursPerWeek    *int   `gorm:"type:int"`
 
 	Skills            pq.StringArray `gorm:"type:text[]"`
 	ToolsTechnologies pq.StringArray `gorm:"type:text[]"`

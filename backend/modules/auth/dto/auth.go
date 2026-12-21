@@ -1,9 +1,9 @@
 package dto
 
 type RegisterRequest struct {
-	FirstName string `json:"first_name" required:"true" minLength:"1" maxLength:"100" example:"Aarav"`
-	LastName  string `json:"last_name" required:"true" minLength:"1" maxLength:"100" example:"Sharma"`
-	Email     string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$" example:"aarav.sharma@example.in"`
+	FirstName string `json:"first_name" required:"true" minLength:"1" maxLength:"100" pattern:"^ *[a-zA-Z]+( [a-zA-Z]+)* *$" example:"Aarav"`
+	LastName  string `json:"last_name" required:"true" minLength:"1" maxLength:"100" pattern:"^ *[a-zA-Z]+( [a-zA-Z]+)* *$" example:"Sharma"`
+	Email     string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^ *[a-zA-Z0-9]([a-zA-Z0-9._+-]*[a-zA-Z0-9])?@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.])+[a-zA-Z]{2,} *$" example:"aarav.sharma@example.in"`
 	Password  string `json:"password" required:"true" minLength:"8" maxLength:"72" example:"Bengaluru@2026"`
 }
 
@@ -13,7 +13,7 @@ type RegisterResponse struct {
 }
 
 type LoginRequest struct {
-	Email    string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$" example:"aarav.sharma@example.in"`
+	Email    string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^ *[a-zA-Z0-9]([a-zA-Z0-9._+-]*[a-zA-Z0-9])?@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.])+[a-zA-Z]{2,} *$" example:"aarav.sharma@example.in"`
 	Password string `json:"password" required:"true" minLength:"8" maxLength:"72" example:"Bengaluru@2026"`
 }
 
@@ -38,7 +38,7 @@ type VerifyEmailResponse struct {
 }
 
 type ResendVerificationRequest struct {
-	Email string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$" example:"aarav.sharma@example.in"`
+	Email string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^ *[a-zA-Z0-9]([a-zA-Z0-9._+-]*[a-zA-Z0-9])?@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.])+[a-zA-Z]{2,} *$" example:"aarav.sharma@example.in"`
 }
 
 type ResendVerificationResponse struct {
@@ -54,7 +54,7 @@ type LogoutResponse struct {
 }
 
 type ForgotPasswordRequest struct {
-	Email string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$" example:"aarav.sharma@example.in"`
+	Email string `json:"email" required:"true" minLength:"3" maxLength:"254" pattern:"^ *[a-zA-Z0-9]([a-zA-Z0-9._+-]*[a-zA-Z0-9])?@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.])+[a-zA-Z]{2,} *$" example:"aarav.sharma@example.in"`
 }
 
 type ForgotPasswordResponse struct {
@@ -70,7 +70,7 @@ type ResetPasswordResponse struct {
 }
 
 type ChangePasswordRequest struct {
-	OldPassword     string `json:"old_password" required:"true" minLength:"1" maxLength:"72" example:"Bengaluru@2026"`
+	OldPassword     string `json:"old_password" required:"true" minLength:"8" maxLength:"72" example:"Bengaluru@2026"`
 	NewPassword     string `json:"new_password" required:"true" minLength:"8" maxLength:"72" example:"Pune@2026x"`
 	ConfirmPassword string `json:"confirm_password" required:"true" minLength:"8" maxLength:"72" example:"Pune@2026x"`
 }
@@ -102,9 +102,7 @@ type RegisterInput struct {
 	Body RegisterRequest
 }
 type RegisterOutput struct {
-	Body struct {
-		Message string `json:"message"`
-	}
+	Body RegisterResponse
 }
 
 type LoginInput struct {
