@@ -11,8 +11,11 @@ import (
 type VerificationAttemptAction string
 
 const (
-	AttemptActionSubmit VerificationAttemptAction = "submit"
-	AttemptActionUpload VerificationAttemptAction = "upload"
+	AttemptActionSubmit           VerificationAttemptAction = "submit"
+	AttemptActionUpload           VerificationAttemptAction = "upload"
+	AttemptActionUpdateIndividual VerificationAttemptAction = "update_individual"
+	AttemptActionUpdateBusiness   VerificationAttemptAction = "update_business"
+	AttemptActionUpdateBank       VerificationAttemptAction = "update_bank"
 )
 
 // VerificationAttemptOutcome records whether the attempt was allowed through

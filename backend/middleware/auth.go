@@ -1,8 +1,8 @@
 package middleware
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +12,7 @@ import (
 	"techguild-backend/utils"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
@@ -33,111 +34,152 @@ var accountRecoveryPaths = map[string]struct{}{
 	"/auth/2fa/verify-recovery-code": {},
 }
 
+func authenticateRequest(ctx context.Context, authHeader string, path string) (*Claims, int, string) {
+	if authHeader == "" {
+		return nil, http.StatusUnauthorized, "Authorization header missing"
+	}
+
+	tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+
+	// Token blacklist check.
+	if postgres.RedisDB != nil {
+		tokenHash := utils.HashToken(tokenString)
+
+		blacklisted, err := postgres.RedisDB.Exists(
+			ctx,
+			"blacklist:"+tokenHash,
+		).Result()
+
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, "Service temporarily unavailable"
+		}
+
+		if blacklisted > 0 {
+			return nil, http.StatusUnauthorized, "Token has been revoked"
+		}
+	}
+
+	// JWT validation.
+	token, err := jwt.ParseWithClaims(
+		tokenString,
+		&Claims{},
+		func(t *jwt.Token) (interface{}, error) {
+			return utils.GetAccessSecret(), nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	)
+
+	if err != nil || !token.Valid {
+		return nil, http.StatusUnauthorized, "Invalid or expired token"
+	}
+
+	claims, ok := token.Claims.(*Claims)
+	if !ok || claims.Type != "access" ||
+		claims.UserID == "" || claims.SessionID == "" {
+		return nil, http.StatusUnauthorized, "Invalid token claims"
+	}
+
+	// Session and account revocation checks.
+	if postgres.RedisDB != nil {
+		revoked, err := postgres.RedisDB.Exists(
+			ctx,
+			"session_revoked:"+claims.SessionID,
+		).Result()
+
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, "Service temporarily unavailable"
+		}
+
+		if revoked > 0 {
+			return nil, http.StatusUnauthorized, "Session has been revoked"
+		}
+
+		rawTS, err := postgres.RedisDB.Get(
+			ctx,
+			"user_revoked_before:"+claims.UserID,
+		).Result()
+
+		if err != nil && err != redis.Nil {
+			return nil, http.StatusServiceUnavailable, "Service temporarily unavailable"
+		}
+
+		if err == nil {
+			revokedBefore, convErr := strconv.ParseInt(rawTS, 10, 64)
+
+			if convErr == nil &&
+				(claims.IssuedAt == nil ||
+					claims.IssuedAt.Time.Unix() <= revokedBefore) {
+				return nil, http.StatusUnauthorized, "Session has been revoked"
+			}
+		}
+	}
+
+	// Authoritative user-status check.
+	if _, recovery := accountRecoveryPaths[path]; !recovery {
+		if postgres.DB == nil {
+			return nil, http.StatusServiceUnavailable, "Service temporarily unavailable"
+		}
+
+		var user models.User
+
+		if err := postgres.DB.
+			Select("id", "status").
+			Where("id = ?", claims.UserID).
+			First(&user).Error; err != nil {
+
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, http.StatusUnauthorized, "Account no longer exists"
+			}
+
+			return nil, http.StatusServiceUnavailable, "Service temporarily unavailable"
+		}
+
+		if user.Status != models.StatusActive {
+			return nil, http.StatusForbidden, "Account is not active"
+		}
+	}
+
+	return claims, 0, ""
+}
+
 func AuthMiddlewareHuma(api huma.API) func(ctx huma.Context, next func(huma.Context)) {
 	return func(ctx huma.Context, next func(huma.Context)) {
-		authHeader := ctx.Header("Authorization")
-
-		if authHeader == "" {
-			huma.WriteErr(api, ctx, http.StatusUnauthorized, "Authorization header missing")
-			return
-		}
-
-		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-
-		// ✅ Blacklist check — logout kiye hue tokens reject karo.
-		// Fail-closed (C2): Redis unavailable hone par 503 do, token ko
-		// blindly accept mat karo.
-		if postgres.RedisDB != nil {
-			tokenHash := utils.HashToken(tokenString)
-			blacklisted, err := postgres.RedisDB.Exists(
-				ctx.Context(),
-				"blacklist:"+tokenHash,
-			).Result()
-			if err != nil {
-				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
-				return
-			}
-			if blacklisted > 0 {
-				huma.WriteErr(api, ctx, http.StatusUnauthorized, "Token has been revoked")
-				return
-			}
-		}
-
-		token, err := jwt.ParseWithClaims(
-			tokenString,
-			&Claims{},
-			func(t *jwt.Token) (interface{}, error) {
-				return utils.GetAccessSecret(), nil
-			},
-			jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		claims, status, message := authenticateRequest(
+			ctx.Context(),
+			ctx.Header("Authorization"),
+			ctx.URL().Path,
 		)
 
-		if err != nil || !token.Valid {
-			fmt.Println("JWT ERROR:", err)
-			huma.WriteErr(api, ctx, http.StatusUnauthorized, "Invalid or expired token")
+		if status != 0 {
+			huma.WriteErr(api, ctx, status, message)
 			return
-		}
-
-		claims := token.Claims.(*Claims)
-		if claims.Type != "access" || claims.UserID == "" || claims.SessionID == "" {
-			huma.WriteErr(api, ctx, http.StatusUnauthorized, "Invalid token claims")
-			return
-		}
-
-		// ✅ Session/account revocation checks — access tokens are invalidated
-		// when the session is revoked (refresh rotation) or when the user's
-		// password is reset (user_revoked_before).
-		// Fail-closed (C2): Redis errors → 503; only redis.Nil / absent key
-		// means "not revoked".
-		if postgres.RedisDB != nil {
-			if revoked, err := postgres.RedisDB.Exists(ctx.Context(), "session_revoked:"+claims.SessionID).Result(); err != nil {
-				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
-				return
-			} else if revoked > 0 {
-				huma.WriteErr(api, ctx, http.StatusUnauthorized, "Session has been revoked")
-				return
-			}
-			rawTS, err := postgres.RedisDB.Get(ctx.Context(), "user_revoked_before:"+claims.UserID).Result()
-			if err != nil && err != redis.Nil {
-				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
-				return
-			}
-			if err == nil {
-				if revokedBefore, convErr := strconv.ParseInt(rawTS, 10, 64); convErr == nil {
-					if claims.IssuedAt == nil || claims.IssuedAt.Time.Unix() <= revokedBefore {
-						huma.WriteErr(api, ctx, http.StatusUnauthorized, "Session has been revoked")
-						return
-					}
-				}
-			}
-		}
-
-		// ✅ Authoritative user-status check (SEC-004): a still-valid access
-		// token must not keep working for suspended / deactivated / deleted
-		// accounts. Fail-closed: DB unavailable → 503, unknown user → 401.
-		if _, recovery := accountRecoveryPaths[ctx.URL().Path]; !recovery {
-			if postgres.DB == nil {
-				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
-				return
-			}
-			var user models.User
-			if err := postgres.DB.Select("id", "status").Where("id = ?", claims.UserID).First(&user).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					huma.WriteErr(api, ctx, http.StatusUnauthorized, "Account no longer exists")
-					return
-				}
-				huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "Service temporarily unavailable")
-				return
-			}
-			if user.Status != models.StatusActive {
-				huma.WriteErr(api, ctx, http.StatusForbidden, "Account is not active")
-				return
-			}
 		}
 
 		newCtx := huma.WithValue(ctx, utils.UserIDKey, claims.UserID)
 		newCtx = huma.WithValue(newCtx, utils.SessionIDKey, claims.SessionID)
+
 		next(newCtx)
+	}
+}
+
+func DocsAuthMiddlewareHuma(api huma.API) func(ctx huma.Context, next func(huma.Context)) {
+	auth := AuthMiddlewareHuma(api)
+
+	protectedPaths := map[string]bool{
+		"/docs":             true,
+		"/openapi.json":     true,
+		"/openapi-3.0.json": true,
+		"/openapi.yaml":     true,
+		"/openapi-3.0.yaml": true,
+	}
+
+	return func(ctx huma.Context, next func(huma.Context)) {
+		if protectedPaths[ctx.URL().Path] {
+			auth(ctx, next)
+			return
+		}
+
+		next(ctx)
 	}
 }
 
@@ -193,5 +235,46 @@ func ClientMiddlewareHuma(api huma.API) func(ctx huma.Context, next func(huma.Co
 		}
 
 		next(ctx)
+	}
+}
+
+func AuthMiddlewareGin() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, status, message := authenticateRequest(
+			c.Request.Context(),
+			c.GetHeader("Authorization"),
+			c.Request.URL.Path,
+		)
+
+		if status != 0 {
+			c.AbortWithStatusJSON(status, gin.H{
+				"error": message,
+			})
+			return
+		}
+
+		c.Set(string(utils.UserIDKey), claims.UserID)
+		c.Set(string(utils.SessionIDKey), claims.SessionID)
+
+		c.Next()
+	}
+}
+
+func ProtectedAssetsAuthGin() gin.HandlerFunc {
+	auth := AuthMiddlewareGin()
+
+	return func(c *gin.Context) {
+		path := c.Request.URL.Path
+
+		protected := path == "/postman.json" ||
+			path == "/uploads" ||
+			strings.HasPrefix(path, "/uploads/")
+
+		if !protected {
+			c.Next()
+			return
+		}
+
+		auth(c)
 	}
 }

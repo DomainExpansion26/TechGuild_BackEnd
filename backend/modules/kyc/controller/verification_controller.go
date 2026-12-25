@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"techguild-backend/apperrors"
@@ -35,6 +37,17 @@ func (c *VerificationController) SetIPResolver(r *utils.IPResolver) {
 	c.ipResolver = r
 }
 
+func (c *VerificationController) resolveClientIP(
+	remoteAddr string,
+	forwardedFor string,
+) (netip.Addr, error) {
+	if c.ipResolver == nil {
+		return netip.Addr{}, errors.New("IP resolver is not configured")
+	}
+
+	return c.ipResolver.Resolve(remoteAddr, forwardedFor)
+}
+
 // Helper to map service errors to Huma HTTP errors
 func mapVerificationError(err error) error {
 	if err == nil {
@@ -56,6 +69,22 @@ func mapVerificationError(err error) error {
 		return huma.Error400BadRequest("This document type is not allowed for your account type")
 	}
 
+	var rlErr *kycrepo.RateLimitError
+	if errors.As(err, &rlErr) {
+		seconds := int(math.Ceil(rlErr.RetryAfter.Seconds()))
+		if seconds < 1 {
+			seconds = 1
+		}
+
+		responseErr := huma.Error429TooManyRequests(
+			fmt.Sprintf("rate limited (%s); retry after %ds", rlErr.Scope, seconds),
+		)
+
+		return huma.ErrorWithHeaders(responseErr, http.Header{
+			"Retry-After": []string{strconv.Itoa(seconds)},
+		})
+	}
+
 	// Default to 400 for business logic validation
 	return huma.Error400BadRequest(err.Error())
 }
@@ -70,7 +99,18 @@ func (c *VerificationController) UpdateIndividualInfoHandler(ctx context.Context
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
-	if err := c.service.UpdateIndividualInfo(userID, input.Body); err != nil {
+	clientIP, err := c.resolveClientIP(input.RemoteAddr, input.ForwardedFor)
+	if err != nil {
+		return nil, huma.Error400BadRequest("invalid client address")
+	}
+
+	if err := c.service.UpdateIndividualInfoRateLimited(
+		ctx,
+		userID,
+		input.Body,
+		clientIP,
+		input.UserAgent,
+	); err != nil {
 		return nil, mapVerificationError(err)
 	}
 
@@ -85,7 +125,18 @@ func (c *VerificationController) UpdateBusinessInfoHandler(ctx context.Context, 
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
-	if err := c.service.UpdateBusinessInfo(userID, input.Body); err != nil {
+	clientIP, err := c.resolveClientIP(input.RemoteAddr, input.ForwardedFor)
+	if err != nil {
+		return nil, huma.Error400BadRequest("invalid client address")
+	}
+
+	if err := c.service.UpdateBusinessInfoRateLimited(
+		ctx,
+		userID,
+		input.Body,
+		clientIP,
+		input.UserAgent,
+	); err != nil {
 		return nil, mapVerificationError(err)
 	}
 
@@ -100,7 +151,18 @@ func (c *VerificationController) UpdateBankDetailsHandler(ctx context.Context, i
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
-	if err := c.service.UpdateBankDetails(userID, input.Body); err != nil {
+	clientIP, err := c.resolveClientIP(input.RemoteAddr, input.ForwardedFor)
+	if err != nil {
+		return nil, huma.Error400BadRequest("invalid client address")
+	}
+
+	if err := c.service.UpdateBankDetailsRateLimited(
+		ctx,
+		userID,
+		input.Body,
+		clientIP,
+		input.UserAgent,
+	); err != nil {
 		return nil, mapVerificationError(err)
 	}
 
@@ -122,7 +184,20 @@ func (c *VerificationController) UploadDocumentHandler(ctx context.Context, inpu
 	form := input.RawBody.Data()
 
 	// ✅ FIXED: form.File implements multipart.File. Pass it directly with filename.
-	res, err := c.service.UploadDocument(userID, form.DocumentType, form.File, form.File.Filename)
+	clientIP, err := c.resolveClientIP(input.RemoteAddr, input.ForwardedFor)
+	if err != nil {
+		return nil, huma.Error400BadRequest("invalid client address")
+	}
+
+	res, err := c.service.UploadDocumentRateLimited(
+		ctx,
+		userID,
+		form.DocumentType,
+		form.File,
+		form.File.Filename,
+		clientIP,
+		input.UserAgent,
+	)
 	if err != nil {
 		return nil, mapVerificationError(err)
 	}
@@ -150,13 +225,6 @@ func (c *VerificationController) SubmitVerificationHandler(ctx context.Context, 
 	userAgent := input.UserAgent
 
 	if err := c.service.SubmitVerification(ctx, userID, clientIP, userAgent); err != nil {
-		var rlErr *kycrepo.RateLimitError
-		if errors.As(err, &rlErr) {
-			seconds := int(math.Ceil(rlErr.RetryAfter.Seconds()))
-			return nil, huma.Error429TooManyRequests(
-				fmt.Sprintf("rate limited (%s); retry after %ds", rlErr.Scope, seconds),
-			)
-		}
 		return nil, mapVerificationError(err)
 	}
 

@@ -109,13 +109,31 @@ func (s *VerificationService) SetRateLimiter(
 	resolver *utils.IPResolver,
 	pepperHex string,
 ) error {
+	if repo == nil {
+		return fmt.Errorf("KYC attempts repository is required")
+	}
+
+	if resolver == nil {
+		return fmt.Errorf("KYC IP resolver is required")
+	}
+
+	if pepperHex == "" {
+		return fmt.Errorf("KYC IP hash pepper is required")
+	}
+
 	pepper, err := hex.DecodeString(pepperHex)
 	if err != nil {
 		return fmt.Errorf("invalid KYC IP pepper (must be hex): %w", err)
 	}
+
+	if len(pepper) < 32 {
+		return fmt.Errorf("KYC IP pepper must be at least 32 bytes")
+	}
+
 	s.attemptsRepo = repo
 	s.ipResolver = resolver
 	s.ipPepper = pepper
+
 	return nil
 }
 
@@ -124,6 +142,74 @@ func (s *VerificationService) SetRateLimiter(
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func (s *VerificationService) reserveKYCAttempt(
+	ctx context.Context,
+	userID string,
+	action models.VerificationAttemptAction,
+	clientIP netip.Addr,
+	userAgent string,
+) (string, error) {
+	if s.attemptsRepo == nil || s.ipResolver == nil {
+		return "", apperrors.ErrInvalidState
+	}
+
+	if postgres.DB == nil {
+		return "", apperrors.ErrInvalidState
+	}
+
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return "", apperrors.ErrInvalidState
+	}
+
+	limits := kycrepo.RateLimits{
+		UserHourly: 3,
+		UserDaily:  10,
+		IPHourly:   10,
+		IPDaily:    30,
+	}
+
+	ipHash := ""
+	if clientIP.IsValid() {
+		ipHash = s.ipResolver.Hash(clientIP, s.ipPepper)
+	}
+
+	requestID := uuid.NewString()
+
+	err = postgres.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return s.attemptsRepo.ReserveAttempt(
+			ctx,
+			tx,
+			kycrepo.ReserveAttemptRequest{
+				UserID:        userUUID,
+				Action:        action,
+				IPHash:        ipHash,
+				UserAgentHash: sha256Hex(userAgent),
+				RequestID:     requestID,
+				Limits:        limits,
+			},
+		)
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return requestID, nil
+}
+
+func (s *VerificationService) releaseKYCAttempt(
+	ctx context.Context,
+	requestID string,
+) {
+	if requestID == "" || s.attemptsRepo == nil {
+		return
+	}
+
+	if err := s.attemptsRepo.MarkFailed(ctx, requestID); err != nil {
+		log.Printf("failed to release KYC rate-limit reservation %s: %v", requestID, err)
+	}
 }
 
 // SetKYCPolicy attaches the env-loaded router policy (main.go, after
@@ -387,6 +473,101 @@ func (s *VerificationService) UploadDocument(userID string, docType string, file
 		FileURL:      doc.FileURL,
 		DocumentType: doc.DocumentType,
 	}, nil
+}
+
+// =====================================================
+// Rate-limited KYC Actions
+// =====================================================
+
+func (s *VerificationService) UpdateIndividualInfoRateLimited(
+	ctx context.Context,
+	userID string,
+	req kycdto.UpdateIndividualInfoRequest,
+	clientIP netip.Addr,
+	userAgent string,
+) error {
+	requestID, err := s.reserveKYCAttempt(
+		ctx, userID, models.AttemptActionUpdateIndividual, clientIP, userAgent,
+	)
+	if err != nil {
+		return err
+	}
+
+	if err := s.UpdateIndividualInfo(userID, req); err != nil {
+		s.releaseKYCAttempt(ctx, requestID)
+		return err
+	}
+
+	return nil
+}
+
+func (s *VerificationService) UpdateBusinessInfoRateLimited(
+	ctx context.Context,
+	userID string,
+	req kycdto.UpdateBusinessInfoRequest,
+	clientIP netip.Addr,
+	userAgent string,
+) error {
+	requestID, err := s.reserveKYCAttempt(
+		ctx, userID, models.AttemptActionUpdateBusiness, clientIP, userAgent,
+	)
+	if err != nil {
+		return err
+	}
+
+	if err := s.UpdateBusinessInfo(userID, req); err != nil {
+		s.releaseKYCAttempt(ctx, requestID)
+		return err
+	}
+
+	return nil
+}
+
+func (s *VerificationService) UpdateBankDetailsRateLimited(
+	ctx context.Context,
+	userID string,
+	req kycdto.UpdateBankDetailsRequest,
+	clientIP netip.Addr,
+	userAgent string,
+) error {
+	requestID, err := s.reserveKYCAttempt(
+		ctx, userID, models.AttemptActionUpdateBank, clientIP, userAgent,
+	)
+	if err != nil {
+		return err
+	}
+
+	if err := s.UpdateBankDetails(userID, req); err != nil {
+		s.releaseKYCAttempt(ctx, requestID)
+		return err
+	}
+
+	return nil
+}
+
+func (s *VerificationService) UploadDocumentRateLimited(
+	ctx context.Context,
+	userID string,
+	docType string,
+	file multipart.File,
+	filename string,
+	clientIP netip.Addr,
+	userAgent string,
+) (*kycdto.UploadDocumentResponse, error) {
+	requestID, err := s.reserveKYCAttempt(
+		ctx, userID, models.AttemptActionUpload, clientIP, userAgent,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	response, err := s.UploadDocument(userID, docType, file, filename)
+	if err != nil {
+		s.releaseKYCAttempt(ctx, requestID)
+		return nil, err
+	}
+
+	return response, nil
 }
 
 // =====================================================

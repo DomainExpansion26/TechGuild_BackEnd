@@ -1089,7 +1089,7 @@ func setupRateLimitedSubmit(
 		t.Fatalf("build IP resolver: %v", err)
 	}
 	svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, rdb)
-	if err := svc.SetRateLimiter(kycrepo.NewAttemptsRepository(), resolver, "00112233445566778899aabbccddeeff"); err != nil {
+	if err := svc.SetRateLimiter(kycrepo.NewAttemptsRepository(), resolver, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"); err != nil {
 		t.Fatalf("SetRateLimiter: %v", err)
 	}
 	return svc, db, userID

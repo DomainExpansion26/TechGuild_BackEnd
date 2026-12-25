@@ -100,6 +100,8 @@ func main() {
 			Routes:   middleware.RateLimitRoutes(),
 		},
 	))
+	// SEC-203: Protect Postman collection and local upload assets.
+	router.Use(middleware.ProtectedAssetsAuthGin())
 
 	router.Static("/uploads", "./uploads")
 
@@ -120,6 +122,7 @@ func main() {
 	apiConfig := apidoc.APIConfig()
 
 	api := humagin.New(router, apiConfig)
+	api.UseMiddleware(middleware.DocsAuthMiddlewareHuma(api))
 
 	router.GET("/postman.json", func(c *gin.Context) {
 		data, err := utils.PostmanCollection(api)
