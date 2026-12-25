@@ -87,6 +87,16 @@ func main() {
 	// SEC-201: Trusted client IP resolution
 	router.Use(middleware.ResolveClientIP(ipResolver))
 
+	router.Use(middleware.TokenBucketMiddleware(
+		middleware.TokenBucketConfig{
+			Pepper:   []byte(cfg.RateLimitIPPepper),
+			Resolver: ipResolver,
+			Routes:   middleware.RateLimitRoutes(),
+		},
+	))
+	// SEC-203: Protect Postman collection and local upload assets.
+	router.Use(middleware.ProtectedAssetsAuthGin())
+
 	router.Static("/uploads", "./uploads")
 
 	router.HEAD("/", func(c *gin.Context) {
@@ -106,6 +116,7 @@ func main() {
 	apiConfig := apidoc.APIConfig()
 
 	api := humagin.New(router, apiConfig)
+	api.UseMiddleware(middleware.DocsAuthMiddlewareHuma(api))
 
 	router.GET("/postman.json", func(c *gin.Context) {
 		data, err := utils.PostmanCollection(api)
