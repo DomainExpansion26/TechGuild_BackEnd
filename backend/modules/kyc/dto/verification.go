@@ -94,42 +94,70 @@ type AdminVerificationListResponse struct {
 // 3. HUMA WRAPPERS
 // ==========================================
 
-type UpdateIndividualInfoInput struct{ Body UpdateIndividualInfoRequest }
-type UpdateIndividualInfoOutput struct{ Body VerificationMessageResponse }
+type UpdateIndividualInfoInput struct {
+	ClientAddrResolver
+	Body UpdateIndividualInfoRequest
+}
 
-type UpdateBusinessInfoInput struct{ Body UpdateBusinessInfoRequest }
-type UpdateBusinessInfoOutput struct{ Body VerificationMessageResponse }
+type UpdateIndividualInfoOutput struct {
+	Body VerificationMessageResponse
+}
 
-type UpdateBankDetailsInput struct{ Body UpdateBankDetailsRequest }
-type UpdateBankDetailsOutput struct{ Body VerificationMessageResponse }
+type UpdateBusinessInfoInput struct {
+	ClientAddrResolver
+	Body UpdateBusinessInfoRequest
+}
 
-type GetVerificationStatusInput struct{}
-type GetVerificationStatusOutput struct{ Body VerificationStatusResponse }
+type UpdateBusinessInfoOutput struct {
+	Body VerificationMessageResponse
+}
+
+type UpdateBankDetailsInput struct {
+	ClientAddrResolver
+	Body UpdateBankDetailsRequest
+}
+
+type UpdateBankDetailsOutput struct {
+	Body VerificationMessageResponse
+}
 
 type UploadDocumentInput struct {
+	ClientAddrResolver
 	RawBody huma.MultipartFormFiles[UploadDocumentForm]
 }
-type UploadDocumentOutput struct{ Body UploadDocumentResponse }
+
+type UploadDocumentOutput struct {
+	Body UploadDocumentResponse
+}
+
+type SubmitVerificationInput struct {
+	ClientAddrResolver
+}
+
+type SubmitVerificationOutput struct {
+	Body VerificationMessageResponse
+}
+
+type GetVerificationStatusInput struct{}
+
+type GetVerificationStatusOutput struct {
+	Body VerificationStatusResponse
+}
 
 // ClientAddrResolver is embedded into SubmitVerificationInput so the handler
 // can read the raw peer address. Huma v2 handlers receive a plain
 // context.Context (not huma.Context), so a resolver is the supported way to
 // capture transport-level request metadata.
 type ClientAddrResolver struct {
-	RemoteAddr string
+	RemoteAddr   string `json:"-"`
+	ForwardedFor string `header:"X-Forwarded-For" maxLength:"255"`
+	UserAgent    string `header:"User-Agent" maxLength:"512"`
 }
 
 func (r *ClientAddrResolver) Resolve(ctx huma.Context) []error {
 	r.RemoteAddr = ctx.RemoteAddr()
 	return nil
 }
-
-type SubmitVerificationInput struct {
-	ClientAddrResolver
-	ForwardedFor string `header:"X-Forwarded-For" maxLength:"255"`
-	UserAgent    string `header:"User-Agent" maxLength:"512"`
-}
-type SubmitVerificationOutput struct{ Body VerificationMessageResponse }
 
 // Admin
 type AdminReviewInput struct {
