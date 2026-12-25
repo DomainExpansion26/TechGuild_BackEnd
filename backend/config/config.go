@@ -162,4 +162,8 @@ type Config struct {
 	// state (approved/rejected). DPDP Act compliance. Loaded from env in
 	// env.go; a non-positive value disables the cleanup job entirely.
 	KYCDocRetentionDays int // env: KYC_DOC_RETENTION_DAYS, default 30
+
+	RateLimitIPPepper string
+
+	AccountLockoutPepper string
 }

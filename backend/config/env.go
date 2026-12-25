@@ -206,6 +206,10 @@ func LoadConfig() (*Config, error) {
 		KYCIPPepper:    os.Getenv("KYC_IP_HASH_PEPPER"),
 		TrustedProxies: os.Getenv("KYC_TRUSTED_PROXY_CIDRS"),
 
+		RateLimitIPPepper: os.Getenv("RATE_LIMIT_IP_PEPPER"),
+
+		AccountLockoutPepper: os.Getenv("ACCOUNT_LOCKOUT_PEPPER"),
+
 		// DPDP Act retention window. getIntWithDefault matters here: an
 		// unset KYC_DOC_RETENTION_DAYS must NOT collapse to 0, which would
 		// silently disable the cleanup job. A declared 0 still disables it
