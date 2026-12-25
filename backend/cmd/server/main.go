@@ -87,6 +87,14 @@ func main() {
 	// SEC-201: Trusted client IP resolution
 	router.Use(middleware.ResolveClientIP(ipResolver))
 
+	router.Use(middleware.TokenBucketMiddleware(
+		middleware.TokenBucketConfig{
+			Pepper:   []byte(cfg.RateLimitIPPepper),
+			Resolver: ipResolver,
+			Routes:   middleware.RateLimitRoutes(),
+		},
+	))
+
 	router.Static("/uploads", "./uploads")
 
 	router.HEAD("/", func(c *gin.Context) {

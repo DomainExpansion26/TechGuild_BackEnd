@@ -364,8 +364,8 @@ func (s *AuthService) ResendVerificationEmail(req authdto.ResendVerificationRequ
 // ---------- Login rate limiting (H1) ----------
 
 const (
-	loginMaxAttempts   = 5
-	loginAttemptWindow = 5 * time.Minute
+// loginMaxAttempts = 5
+// loginAttemptWindow = 5 * time.Minute
 )
 
 const (
@@ -408,52 +408,52 @@ func (s *AuthService) checkRegisterRateLimit(ip string) error {
 	return nil
 }
 
-func loginAttemptKey(email, ip string) string {
-	return "login_attempts:" + email + ":" + ip
-}
+// func loginAttemptKey(email, ip string) string {
+// 	return "login_attempts:" + email + ":" + ip
+// }
 
 // checkLoginRateLimit returns apperrors.ErrTooManyFailedAttempts when the user+IP pair has too many
 // failed attempts. Fails open when Redis is unavailable (login continues).
-func (s *AuthService) checkLoginRateLimit(email, ip string) error {
-	if s.verificationRepo.Redis == nil {
-		return nil
-	}
-	key := loginAttemptKey(email, ip)
-	count, err := s.verificationRepo.Redis.Get(context.Background(), key).Int()
-	if err != nil {
-		if err == redis.Nil {
-			return nil
-		}
-		log.Printf("login rate limit check error: %v", err)
-		return nil
-	}
-	if count >= loginMaxAttempts {
-		return apperrors.ErrTooManyFailedAttempts
-	}
-	return nil
-}
+// func (s *AuthService) checkLoginRateLimit(email, ip string) error {
+// 	if s.verificationRepo.Redis == nil {
+// 		return nil
+// 	}
+// 	key := loginAttemptKey(email, ip)
+// 	count, err := s.verificationRepo.Redis.Get(context.Background(), key).Int()
+// 	if err != nil {
+// 		if err == redis.Nil {
+// 			return nil
+// 		}
+// 		log.Printf("login rate limit check error: %v", err)
+// 		return nil
+// 	}
+// 	if count >= loginMaxAttempts {
+// 		return apperrors.ErrTooManyFailedAttempts
+// 	}
+// 	return nil
+// }
 
-func (s *AuthService) recordFailedLogin(email, ip string) {
-	if s.verificationRepo.Redis == nil {
-		return
-	}
-	key := loginAttemptKey(email, ip)
-	count, err := s.verificationRepo.Redis.Incr(context.Background(), key).Result()
-	if err != nil {
-		log.Printf("login rate limit incr error: %v", err)
-		return
-	}
-	if count == 1 {
-		_ = s.verificationRepo.Redis.Expire(context.Background(), key, loginAttemptWindow).Err()
-	}
-}
+// func (s *AuthService) recordFailedLogin(email, ip string) {
+// 	if s.verificationRepo.Redis == nil {
+// 		return
+// 	}
+// 	key := loginAttemptKey(email, ip)
+// 	count, err := s.verificationRepo.Redis.Incr(context.Background(), key).Result()
+// 	if err != nil {
+// 		log.Printf("login rate limit incr error: %v", err)
+// 		return
+// 	}
+// 	if count == 1 {
+// 		_ = s.verificationRepo.Redis.Expire(context.Background(), key, loginAttemptWindow).Err()
+// 	}
+// }
 
-func (s *AuthService) clearFailedLogins(email, ip string) {
-	if s.verificationRepo.Redis == nil {
-		return
-	}
-	_ = s.verificationRepo.Redis.Del(context.Background(), loginAttemptKey(email, ip)).Err()
-}
+// func (s *AuthService) clearFailedLogins(email, ip string) {
+// 	if s.verificationRepo.Redis == nil {
+// 		return
+// 	}
+// 	_ = s.verificationRepo.Redis.Del(context.Background(), loginAttemptKey(email, ip)).Err()
+// }
 
 func (s *AuthService) resendPendingVerificationIfPasswordMatches(email, password string) {
 	pending, err := s.pendingRepo.GetByEmail(email)
@@ -469,7 +469,7 @@ func (s *AuthService) resendPendingVerificationIfPasswordMatches(email, password
 func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAgent string) (*authdto.LoginResponse, string, error) {
 	req.Email = utils.NormalizeEmail(req.Email)
 
-	if err := s.checkLoginRateLimit(req.Email, ipAddress); err != nil {
+	if err := s.checkAccountLockout(req.Email); err != nil {
 		return nil, "", err
 	}
 
@@ -479,15 +479,18 @@ func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAge
 			// Perform a dummy password check to mitigate timing attacks
 			utils.CheckPassword(req.Password, dummyHash)
 			s.resendPendingVerificationIfPasswordMatches(req.Email, req.Password)
-			s.recordFailedLogin(req.Email, ipAddress)
+			if err := s.recordFailedAccountLogin(req.Email); err != nil {
+				return nil, "", err
+			}
 			return nil, "", errors.New("invalid email or password")
 		}
-		s.recordFailedLogin(req.Email, ipAddress)
-		return nil, "", errors.New("invalid email or password")
+		return nil, "", errors.New("something went wrong while logging in")
 	}
 
 	if !utils.CheckPassword(req.Password, user.PasswordHash) {
-		s.recordFailedLogin(req.Email, ipAddress)
+		if err := s.recordFailedAccountLogin(req.Email); err != nil {
+			return nil, "", err
+		}
 		return nil, "", errors.New("invalid email or password")
 	}
 
@@ -495,7 +498,9 @@ func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAge
 		// M6: uniform message (no account-state enumeration); silently resend
 		// verification email (existing 60s cooldown prevents spam)
 		_ = s.ResendVerificationEmail(authdto.ResendVerificationRequest{Email: req.Email})
-		s.recordFailedLogin(req.Email, ipAddress)
+		if err := s.recordFailedAccountLogin(req.Email); err != nil {
+			return nil, "", err
+		}
 		return nil, "", errors.New("invalid email or password")
 	}
 
@@ -508,11 +513,17 @@ func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAge
 	}
 
 	if user.Status != models.StatusActive {
-		s.recordFailedLogin(req.Email, ipAddress)
+		if err := s.recordFailedAccountLogin(req.Email); err != nil {
+			return nil, "", err
+		}
 		return nil, "", errors.New("invalid email or password")
 	}
 
 	requiresAccountType := user.AccountType == nil || *user.AccountType == ""
+
+	if err := s.clearAccountLockout(req.Email); err != nil {
+		return nil, "", err
+	}
 
 	// ---------- 2FA CHECK (new) ----------
 	if user.TwoFactorEnabled {
@@ -556,8 +567,6 @@ func (s *AuthService) Login(req authdto.LoginRequest, device, ipAddress, userAge
 	if err != nil {
 		return nil, "", err
 	}
-
-	s.clearFailedLogins(req.Email, ipAddress)
 
 	return &authdto.LoginResponse{
 		Message:             "Login successful",
