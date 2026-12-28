@@ -220,6 +220,7 @@ type postmanBody struct {
 var bodylessOps = map[string]struct{}{
 	"save-quest":                        {},
 	"accept-quest-application":          {},
+	"shortlist-quest-application":       {},
 	"withdraw-quest-application":        {},
 	"2fa-setup":                         {},
 	"like-guildhall-post":               {},

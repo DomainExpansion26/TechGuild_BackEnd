@@ -94,6 +94,8 @@ kyc-ml-service.bak.*
 *.sqlite3
 *.db
 node_modules/
+postman
+.postman
 
 # ==========================================
 # Preserve Templates
