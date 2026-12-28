@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"strings"
+
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
@@ -8,18 +10,30 @@ import (
 	"techguild-backend/models"
 )
 
+type FreelancerStats struct {
+	CompletedQuests int
+	Rating          float64
+	ReviewsCount    int
+	Verified        bool
+}
+
 type QuestApplicationRepository interface {
 	Create(app *models.QuestApplication) error
 	FindByID(id uuid.UUID) (*models.QuestApplication, error)
 	FindByQuestAndFreelancer(questID, freelancerID uuid.UUID) (*models.QuestApplication, error)
 	ListByQuestID(questID uuid.UUID, status string) ([]models.QuestApplication, error)
 
-	ListByQuestIDPaginated(questID uuid.UUID, status string, limit, offset int) ([]models.QuestApplication, int64, error)
+	ListByQuestIDPaginated(questID uuid.UUID, status, search string, limit, offset int) ([]models.QuestApplication, int64, error)
 
 	// CountByStatusForFreelancer returns application counts grouped by status.
 	CountByStatusForFreelancer(freelancerID uuid.UUID) (map[string]int64, error)
+	// CountByStatusForClient returns application counts grouped by status for quests owned by the client.
+	CountByStatusForClient(clientID uuid.UUID) (map[string]int64, error)
 	// ListRecentByFreelancer returns the freelancer's latest applications with Quest preloaded.
 	ListRecentByFreelancer(freelancerID uuid.UUID, limit int) ([]models.QuestApplication, error)
+	GetIndividualProfilesByUserIDs(userIDs []uuid.UUID) (map[uuid.UUID]models.IndividualProfile, error)
+	GetAgencyProfilesByUserIDs(userIDs []uuid.UUID) (map[uuid.UUID]models.AgencyProfile, error)
+	GetFreelancerStats(userIDs []uuid.UUID) (map[uuid.UUID]FreelancerStats, error)
 	Update(app *models.QuestApplication) error
 	AcceptApplicationAtomic(
 		tx *gorm.DB,
@@ -76,36 +90,34 @@ func (r *questApplicationRepository) ListByQuestID(questID uuid.UUID, status str
 	return apps, err
 }
 
-func (r *questApplicationRepository) ListByQuestIDPaginated(questID uuid.UUID, status string, limit, offset int) ([]models.QuestApplication, int64, error) {
+func (r *questApplicationRepository) ListByQuestIDPaginated(questID uuid.UUID, status, search string, limit, offset int) ([]models.QuestApplication, int64, error) {
 	var apps []models.QuestApplication
 	var total int64
 
-	countQuery := r.db.Model(&models.QuestApplication{}).Where("quest_id = ?", questID)
-
-	if status != "" {
-		countQuery = countQuery.Where("status = ?", status)
+	applyFilters := func(q *gorm.DB) *gorm.DB {
+		q = q.Where("quest_applications.quest_id = ?", questID)
+		if status != "" {
+			q = q.Where("quest_applications.status = ?", status)
+		}
+		if term := strings.ToLower(strings.TrimSpace(search)); term != "" {
+			like := "%" + term + "%"
+			q = q.Joins("JOIN users AS applicant ON applicant.id = quest_applications.freelancer_id").
+				Where("(LOWER(applicant.first_name || ' ' || COALESCE(applicant.last_name, '')) LIKE ? OR LOWER(applicant.email) LIKE ? OR LOWER(quest_applications.cover_letter) LIKE ? OR LOWER(CAST(quest_applications.highlighted_skills AS TEXT)) LIKE ?)", like, like, like, like)
+		}
+		return q
 	}
 
-	if err := countQuery.Count(&total).Error; err != nil {
+	if err := applyFilters(r.db.Model(&models.QuestApplication{})).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	query := r.db.Where("quest_id = ?", questID)
-
-	if status != "" {
-		query = query.Where("status = ?", status)
-	}
-
-	// 	- Count() it count total matching applications
-	// - status same in both filter count and list
-	// - Limit() it controls maximum quantity of records
-	// - Offset() it controls skip records according to page
-	// - id DESC provide stable secondary ordering
+	query := applyFilters(r.db.Model(&models.QuestApplication{}))
 	err := query.
+		Select("quest_applications.*").
 		Preload("Freelancer").
 		Preload("Party").
-		Order("created_at DESC").
-		Order("id DESC").
+		Order("quest_applications.created_at DESC").
+		Order("quest_applications.id DESC").
 		Limit(limit).
 		Offset(offset).
 		Find(&apps).Error
@@ -185,10 +197,120 @@ func (r *questApplicationRepository) ListRecentByFreelancer(freelancerID uuid.UU
 		limit = 5
 	}
 	var apps []models.QuestApplication
-	err := r.db.Preload("Quest").
+	err := r.db.Preload("Quest").Preload("Quest.Client").
 		Where("freelancer_id = ?", freelancerID).
-		Order("created_at DESC").
+		Order("updated_at DESC").
+		Order("id DESC").
 		Limit(limit).
 		Find(&apps).Error
 	return apps, err
+}
+
+func (r *questApplicationRepository) CountByStatusForClient(clientID uuid.UUID) (map[string]int64, error) {
+	type row struct {
+		Status string
+		Count  int64
+	}
+	var rows []row
+	err := r.db.Model(&models.QuestApplication{}).
+		Select("quest_applications.status AS status, COUNT(*) AS count").
+		Joins("JOIN quests ON quests.id = quest_applications.quest_id").
+		Where("quests.client_id = ?", clientID).
+		Group("quest_applications.status").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		out[row.Status] = row.Count
+	}
+	return out, nil
+}
+
+func (r *questApplicationRepository) GetIndividualProfilesByUserIDs(userIDs []uuid.UUID) (map[uuid.UUID]models.IndividualProfile, error) {
+	out := make(map[uuid.UUID]models.IndividualProfile, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	var profiles []models.IndividualProfile
+	if err := r.db.Where("user_id IN ?", userIDs).Find(&profiles).Error; err != nil {
+		return out, err
+	}
+	for _, p := range profiles {
+		out[p.UserID] = p
+	}
+	return out, nil
+}
+
+func (r *questApplicationRepository) GetAgencyProfilesByUserIDs(userIDs []uuid.UUID) (map[uuid.UUID]models.AgencyProfile, error) {
+	out := make(map[uuid.UUID]models.AgencyProfile, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	var profiles []models.AgencyProfile
+	if err := r.db.Where("user_id IN ?", userIDs).Find(&profiles).Error; err != nil {
+		return out, err
+	}
+	for _, p := range profiles {
+		out[p.UserID] = p
+	}
+	return out, nil
+}
+
+func (r *questApplicationRepository) GetFreelancerStats(userIDs []uuid.UUID) (map[uuid.UUID]FreelancerStats, error) {
+	out := make(map[uuid.UUID]FreelancerStats, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+
+	type completedRow struct {
+		AssignedFreelancerID uuid.UUID
+		Count                int
+	}
+	var completed []completedRow
+	if err := r.db.Model(&models.Quest{}).
+		Select("assigned_freelancer_id, COUNT(*) AS count").
+		Where("assigned_freelancer_id IN ? AND status = ?", userIDs, models.QuestStatusCompleted).
+		Group("assigned_freelancer_id").
+		Scan(&completed).Error; err == nil {
+		for _, row := range completed {
+			s := out[row.AssignedFreelancerID]
+			s.CompletedQuests = row.Count
+			out[row.AssignedFreelancerID] = s
+		}
+	}
+
+	type ratingRow struct {
+		AssignedFreelancerID uuid.UUID
+		AvgRating            float64
+		Count                int
+	}
+	var ratings []ratingRow
+	if err := r.db.Model(&models.QuestReview{}).
+		Select("quests.assigned_freelancer_id AS assigned_freelancer_id, AVG(quest_reviews.rating) AS avg_rating, COUNT(*) AS count").
+		Joins("JOIN quests ON quests.id = quest_reviews.quest_id").
+		Where("quests.assigned_freelancer_id IN ?", userIDs).
+		Group("quests.assigned_freelancer_id").
+		Scan(&ratings).Error; err == nil {
+		for _, row := range ratings {
+			s := out[row.AssignedFreelancerID]
+			s.Rating = row.AvgRating
+			s.ReviewsCount = row.Count
+			out[row.AssignedFreelancerID] = s
+		}
+	}
+
+	var verifiedIDs []uuid.UUID
+	if err := r.db.Model(&models.VerificationRecord{}).
+		Where("user_id IN ? AND status = ?", userIDs, models.VerificationApproved).
+		Pluck("user_id", &verifiedIDs).Error; err == nil {
+		for _, id := range verifiedIDs {
+			s := out[id]
+			s.Verified = true
+			out[id] = s
+		}
+	}
+
+	return out, nil
 }

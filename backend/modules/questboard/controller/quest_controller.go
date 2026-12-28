@@ -227,3 +227,77 @@ func (c *QuestController) BoardSummaryHandler(ctx context.Context, input *questb
 
 	return &questboarddto.QuestBoardSummaryOutput{Body: *res}, nil
 }
+
+// DeleteQuestHandler handles DELETE /v1/quests/{id} (draft-only).
+func (c *QuestController) DeleteQuestHandler(ctx context.Context, input *questboarddto.DeleteQuestInput) (*questboarddto.DeleteQuestOutput, error) {
+	clientID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("user is not authenticated")
+	}
+	res, err := c.svc.DeleteQuest(clientID, input.ID)
+	if err != nil {
+		switch {
+		case errors.Is(err, apperrors.ErrQuestNotFound):
+			return nil, huma.Error404NotFound(err.Error())
+		case errors.Is(err, apperrors.ErrQuestNotOwner):
+			return nil, huma.Error403Forbidden(err.Error())
+		case errors.Is(err, apperrors.ErrQuestNotEditable):
+			return nil, huma.Error409Conflict(err.Error())
+		case errors.Is(err, apperrors.ErrInvalidUserID):
+			return nil, huma.Error401Unauthorized(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.DeleteQuestOutput{Body: *res}, nil
+}
+
+// ClientSummaryHandler handles GET /v1/quests/client/summary.
+func (c *QuestController) ClientSummaryHandler(ctx context.Context, input *questboarddto.ClientQuestSummaryInput) (*questboarddto.ClientQuestSummaryOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("user is not authenticated")
+	}
+	res, err := c.svc.GetClientSummary(userID)
+	if err != nil {
+		if errors.Is(err, apperrors.ErrUserNotFound) || errors.Is(err, apperrors.ErrInvalidUserID) {
+			return nil, huma.Error401Unauthorized(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.ClientQuestSummaryOutput{Body: *res}, nil
+}
+
+// ListQuestActivityHandler handles GET /v1/quests/activity.
+func (c *QuestController) ListQuestActivityHandler(ctx context.Context, input *questboarddto.ListQuestActivityInput) (*questboarddto.ListQuestActivityOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("user is not authenticated")
+	}
+	res, err := c.svc.ListQuestActivity(userID, *input)
+	if err != nil {
+		if errors.Is(err, apperrors.ErrInvalidUserID) {
+			return nil, huma.Error401Unauthorized(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.ListQuestActivityOutput{Body: *res}, nil
+}
+
+// GetQuestActivityHandler handles GET /v1/quests/{id}/activity.
+func (c *QuestController) GetQuestActivityHandler(ctx context.Context, input *questboarddto.GetQuestActivityInput) (*questboarddto.GetQuestActivityOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("user is not authenticated")
+	}
+	res, err := c.svc.GetQuestActivity(userID, input.ID, *input)
+	if err != nil {
+		switch {
+		case errors.Is(err, apperrors.ErrQuestNotFound):
+			return nil, huma.Error404NotFound(err.Error())
+		case errors.Is(err, apperrors.ErrQuestNotVisible), errors.Is(err, apperrors.ErrInvalidUserID):
+			return nil, huma.Error403Forbidden(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.GetQuestActivityOutput{Body: *res}, nil
+}
