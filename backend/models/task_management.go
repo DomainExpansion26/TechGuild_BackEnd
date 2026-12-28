@@ -60,6 +60,16 @@ const (
 	ActivityQuestApproved              ActivityActionType = "quest_approved"
 	ActivityQuestApprovalCancelled     ActivityActionType = "quest_approval_cancelled"
 	ActivityQuestSaved                 ActivityActionType = "quest_saved"
+	ActivityQuestPublished             ActivityActionType = "quest_published"
+	ActivityQuestUpdated               ActivityActionType = "quest_updated"
+	ActivityQuestCancelled             ActivityActionType = "quest_cancelled"
+	ActivityApplicationSubmitted       ActivityActionType = "application_submitted"
+	ActivityApplicationRevised         ActivityActionType = "application_revised"
+	ActivityApplicationUnderReview     ActivityActionType = "application_under_review"
+	ActivityApplicationShortlisted     ActivityActionType = "application_shortlisted"
+	ActivityApplicationUnshortlisted   ActivityActionType = "application_unshortlisted"
+	ActivityApplicationRejected        ActivityActionType = "application_rejected"
+	ActivityApplicationWithdrawn       ActivityActionType = "application_withdrawn"
 
 	// NEW — Milestone negotiation flow (freelancer ↔ client)
 	ActivityMilestoneSentForReview       ActivityActionType = "milestone_sent_for_review"
