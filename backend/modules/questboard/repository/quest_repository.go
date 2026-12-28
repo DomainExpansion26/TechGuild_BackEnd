@@ -34,6 +34,16 @@ type QuestFilter struct {
 	Limit        int
 }
 
+type ClientReputation struct {
+	Verified        bool
+	Rating          float64
+	ReviewsCount    int
+	QuestsPosted    int
+	QuestsCompleted int
+	TotalSpentMinor int64
+	MemberSince     time.Time
+}
+
 type QuestRepository interface {
 	CreateQuestWithSkills(quest *models.Quest, skills []models.QuestSkill) error
 	FindByID(questID uuid.UUID) (*models.Quest, error)
@@ -54,6 +64,7 @@ type QuestRepository interface {
 	ListQuestsForPartyViewer(userID uuid.UUID, status string) ([]models.Quest, error)
 	// ToggleSavedQuest bookmarks/unbookmarks a quest and reports the new state.
 	ToggleSavedQuest(userID, questID uuid.UUID) (bool, error)
+	FindSavedQuest(userID, questID uuid.UUID) (*models.SavedQuest, error)
 	SavedQuestIDs(userID uuid.UUID, questIDs []uuid.UUID) (map[uuid.UUID]bool, error)
 	ListSavedQuests(userID uuid.UUID) ([]models.Quest, error)
 	ListSavedQuestsPaginated(userID uuid.UUID, limit int, offset int) ([]models.Quest, int64, error)
@@ -65,6 +76,15 @@ type QuestRepository interface {
 	GetUserSkillNames(userID uuid.UUID) ([]string, error)
 	// CreateQuestActivity appends a single quest activity feed entry.
 	CreateQuestActivity(activity *models.QuestActivity) error
+	DeleteQuest(questID uuid.UUID) error
+	FindChatChannelIDByQuestID(questID uuid.UUID) (*uuid.UUID, error)
+	GetClientReputations(clientIDs []uuid.UUID) (map[uuid.UUID]ClientReputation, error)
+	CountQuestsByStatusForClient(clientID uuid.UUID) (map[string]int64, error)
+	ListRecentQuestsByClient(clientID uuid.UUID, limit int) ([]models.Quest, error)
+	ListActivitiesForUser(userID uuid.UUID, page, limit, days int, questID *uuid.UUID) ([]models.QuestActivity, int64, error)
+	ListActivitiesByQuestID(questID uuid.UUID, page, limit, days int) ([]models.QuestActivity, int64, error)
+	CountActivitiesByQuestID(questID uuid.UUID) (int64, error)
+	GetQuestTitlesByIDs(questIDs []uuid.UUID) (map[uuid.UUID]string, error)
 }
 
 type questRepository struct {
@@ -437,7 +457,8 @@ func (r *questRepository) ToggleSavedQuest(userID, questID uuid.UUID) (bool, err
 	if res.RowsAffected > 0 {
 		return false, nil
 	}
-	if err := r.db.Create(&models.SavedQuest{UserID: userID, QuestID: questID}).Error; err != nil {
+	now := time.Now()
+	if err := r.db.Create(&models.SavedQuest{UserID: userID, QuestID: questID, SavedAt: &now}).Error; err != nil {
 		// A concurrent request may have just inserted the bookmark.
 		var count int64
 		if e := r.db.Model(&models.SavedQuest{}).
@@ -448,6 +469,18 @@ func (r *questRepository) ToggleSavedQuest(userID, questID uuid.UUID) (bool, err
 		return false, err
 	}
 	return true, nil
+}
+
+func (r *questRepository) FindSavedQuest(userID, questID uuid.UUID) (*models.SavedQuest, error) {
+	var saved models.SavedQuest
+	err := r.db.Where("user_id = ? AND quest_id = ?", userID, questID).First(&saved).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &saved, nil
 }
 
 // SavedQuestIDs returns the subset of questIDs bookmarked by the user.
@@ -533,6 +566,249 @@ func (r *questRepository) IncrementQuestViews(questID uuid.UUID) error {
 // CreateQuestActivity appends a single quest activity feed entry.
 func (r *questRepository) CreateQuestActivity(activity *models.QuestActivity) error {
 	return r.db.Create(activity).Error
+}
+
+func (r *questRepository) DeleteQuest(questID uuid.UUID) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("quest_id = ?", questID).Delete(&models.QuestSkill{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("quest_id = ?", questID).Delete(&models.SavedQuest{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", questID).Delete(&models.Quest{}).Error
+	})
+}
+
+func (r *questRepository) FindChatChannelIDByQuestID(questID uuid.UUID) (*uuid.UUID, error) {
+	var channel models.QuestChatChannel
+	if err := r.db.Select("id").Where("quest_id = ?", questID).First(&channel).Error; err != nil {
+		return nil, err
+	}
+	id := channel.ID
+	return &id, nil
+}
+
+func (r *questRepository) GetClientReputations(clientIDs []uuid.UUID) (map[uuid.UUID]ClientReputation, error) {
+	out := make(map[uuid.UUID]ClientReputation, len(clientIDs))
+	if len(clientIDs) == 0 {
+		return out, nil
+	}
+
+	unique := make([]uuid.UUID, 0, len(clientIDs))
+	seen := make(map[uuid.UUID]bool, len(clientIDs))
+	for _, id := range clientIDs {
+		if id == uuid.Nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	var users []models.User
+	if err := r.db.Select("id", "created_at").Where("id IN ?", unique).Find(&users).Error; err == nil {
+		for _, u := range users {
+			rep := out[u.ID]
+			rep.MemberSince = u.CreatedAt
+			out[u.ID] = rep
+		}
+	}
+
+	var quests []models.Quest
+	if err := r.db.Select("id", "client_id", "status", "budget_minor").
+		Where("client_id IN ?", unique).Find(&quests).Error; err == nil {
+		for _, q := range quests {
+			rep := out[q.ClientID]
+			rep.QuestsPosted++
+			if q.Status == models.QuestStatusCompleted {
+				rep.QuestsCompleted++
+				rep.TotalSpentMinor += q.BudgetMinor
+			}
+			out[q.ClientID] = rep
+		}
+	}
+
+	type reviewRow struct {
+		ClientID uuid.UUID
+		Avg      float64
+		Count    int
+	}
+	var reviews []reviewRow
+	if err := r.db.Model(&models.QuestReview{}).
+		Select("client_id, AVG(rating) AS avg, COUNT(*) AS count").
+		Where("client_id IN ?", unique).
+		Group("client_id").
+		Scan(&reviews).Error; err == nil {
+		for _, row := range reviews {
+			rep := out[row.ClientID]
+			rep.Rating = row.Avg
+			rep.ReviewsCount = row.Count
+			out[row.ClientID] = rep
+		}
+	}
+
+	var verifiedIDs []uuid.UUID
+	if err := r.db.Model(&models.VerificationRecord{}).
+		Where("user_id IN ? AND status = ?", unique, models.VerificationApproved).
+		Pluck("user_id", &verifiedIDs).Error; err == nil {
+		for _, id := range verifiedIDs {
+			rep := out[id]
+			rep.Verified = true
+			out[id] = rep
+		}
+	}
+
+	return out, nil
+}
+
+func (r *questRepository) CountQuestsByStatusForClient(clientID uuid.UUID) (map[string]int64, error) {
+	type row struct {
+		Status string
+		Count  int64
+	}
+	var rows []row
+	if err := r.db.Model(&models.Quest{}).
+		Select("status, COUNT(*) AS count").
+		Where("client_id = ?", clientID).
+		Group("status").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		out[row.Status] = row.Count
+	}
+	return out, nil
+}
+
+func (r *questRepository) ListRecentQuestsByClient(clientID uuid.UUID, limit int) ([]models.Quest, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	var quests []models.Quest
+	err := r.db.Model(&models.Quest{}).
+		Where("client_id = ?", clientID).
+		Preload("Client").
+		Preload("Skills").
+		Preload("Milestones").
+		Order("updated_at DESC").
+		Limit(limit).
+		Find(&quests).Error
+	return quests, err
+}
+
+func (r *questRepository) ListActivitiesForUser(userID uuid.UUID, page, limit, days int, questID *uuid.UUID) ([]models.QuestActivity, int64, error) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	partyIDs := r.db.Model(&models.PartyMember{}).
+		Select("party_id").
+		Where("user_id = ? AND status = ?", userID, models.MemberActive)
+	appliedQuestIDs := r.db.Model(&models.QuestApplication{}).
+		Select("quest_id").
+		Where("freelancer_id = ?", userID)
+
+	scope := func() *gorm.DB {
+		q := r.db.Model(&models.QuestActivity{}).
+			Joins("JOIN quests ON quests.id = quest_activities.quest_id").
+			Where("(quests.client_id = ? OR quests.assigned_freelancer_id = ? OR quests.accepted_party_id IN (?) OR quest_activities.quest_id IN (?))",
+				userID, userID, partyIDs, appliedQuestIDs)
+		if questID != nil && *questID != uuid.Nil {
+			q = q.Where("quest_activities.quest_id = ?", *questID)
+		}
+		if days > 0 {
+			q = q.Where("quest_activities.created_at >= ?", time.Now().AddDate(0, 0, -days))
+		}
+		return q
+	}
+
+	var total int64
+	if err := scope().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var activities []models.QuestActivity
+	err := scope().
+		Preload("Actor").
+		Order("quest_activities.created_at DESC").
+		Order("quest_activities.id DESC").
+		Limit(limit).
+		Offset((page - 1) * limit).
+		Find(&activities).Error
+	return activities, total, err
+}
+
+func (r *questRepository) ListActivitiesByQuestID(questID uuid.UUID, page, limit, days int) ([]models.QuestActivity, int64, error) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	scope := func() *gorm.DB {
+		q := r.db.Model(&models.QuestActivity{}).Where("quest_id = ?", questID)
+		if days > 0 {
+			q = q.Where("created_at >= ?", time.Now().AddDate(0, 0, -days))
+		}
+		return q
+	}
+
+	var total int64
+	if err := scope().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var activities []models.QuestActivity
+	err := scope().
+		Preload("Actor").
+		Order("created_at DESC").
+		Order("id DESC").
+		Limit(limit).
+		Offset((page - 1) * limit).
+		Find(&activities).Error
+	return activities, total, err
+}
+
+func (r *questRepository) CountActivitiesByQuestID(questID uuid.UUID) (int64, error) {
+	var total int64
+	err := r.db.Model(&models.QuestActivity{}).Where("quest_id = ?", questID).Count(&total).Error
+	return total, err
+}
+
+func (r *questRepository) GetQuestTitlesByIDs(questIDs []uuid.UUID) (map[uuid.UUID]string, error) {
+	out := make(map[uuid.UUID]string, len(questIDs))
+	if len(questIDs) == 0 {
+		return out, nil
+	}
+	type row struct {
+		ID    uuid.UUID
+		Title string
+	}
+	var rows []row
+	if err := r.db.Model(&models.Quest{}).
+		Select("id, title").
+		Where("id IN ?", questIDs).
+		Scan(&rows).Error; err != nil {
+		return out, err
+	}
+	for _, row := range rows {
+		out[row.ID] = row.Title
+	}
+	return out, nil
 }
 
 // CountApplicantsByQuestIDs returns application counts keyed by quest ID.
