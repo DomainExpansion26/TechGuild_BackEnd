@@ -58,13 +58,17 @@ func (r *GuildhallCommentRepository) Update(comment *models.GuildhallComment) er
 		Model(&models.GuildhallComment{}).
 		Where("id = ? AND author_id = ?", comment.ID, comment.AuthorID).
 		Update("content", comment.Content)
+
 	if result.Error != nil {
 		return result.Error
 	}
+
 	if result.RowsAffected == 0 {
 		return gorm.ErrRecordNotFound
 	}
-	return nil
+
+	// Fetch the updated comment from the database
+	return postgres.DB.First(comment, "id = ?", comment.ID).Error
 }
 
 func (r *GuildhallCommentRepository) Delete(commentID uuid.UUID) error {
@@ -72,8 +76,10 @@ func (r *GuildhallCommentRepository) Delete(commentID uuid.UUID) error {
 	if result.Error != nil {
 		return result.Error
 	}
+
 	if result.RowsAffected == 0 {
 		return gorm.ErrRecordNotFound
 	}
+
 	return nil
 }
