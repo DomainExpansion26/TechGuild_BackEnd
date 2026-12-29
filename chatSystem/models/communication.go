@@ -44,6 +44,7 @@ type ChatChannel struct {
 	QuestID   *uuid.UUID  `gorm:"type:uuid;index" json:"quest_id,omitempty"`
 	PartyID   *uuid.UUID  `gorm:"type:uuid;index" json:"party_id,omitempty"`
 	CreatedBy *uuid.UUID  `gorm:"type:uuid;index" json:"created_by,omitempty"`
+	DMKey     *string     `gorm:"type:varchar(100);uniqueIndex:idx_chat_channels_dm_key" json:"-"`
 	CreatedAt time.Time   `gorm:"not null" json:"created_at"`
 	UpdatedAt time.Time   `gorm:"not null" json:"updated_at"`
 
@@ -153,4 +154,3 @@ func (cm *ChannelMember) BeforeCreate(tx *gorm.DB) error {
 	}
 	return nil
 }
-

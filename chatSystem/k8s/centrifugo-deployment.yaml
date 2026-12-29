@@ -43,6 +43,11 @@ spec:
                 secretKeyRef:
                   name: centrifugo-secrets
                   key: api_key
+            - name: CENTRIFUGO_PROXY_STATIC_HTTP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: centrifugo-secrets
+                  key: proxy_static_headers
           volumeMounts:
             - name: config-volume
               mountPath: /etc/centrifugo

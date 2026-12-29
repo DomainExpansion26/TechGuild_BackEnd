@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"techguild-chat/dto"
@@ -38,18 +39,18 @@ func NewPinService(db *gorm.DB, centrifugo CentrifugoService) PinService {
 // PinMessage sets is_pinned = true on communication_records
 func (s *pinService) PinMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID) (*dto.PinMessageResponse, error) {
 	// Scoped to channel members only
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
+	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+		return nil, err
 	}
 
 	var message models.CommunicationRecord
 	if err := s.db.WithContext(ctx).
 		Where("id = ? AND channel_id = ?", msgID, channelID).
 		First(&message).Error; err != nil {
-		return nil, ErrMessageNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrMessageNotFound
+		}
+		return nil, fmt.Errorf("failed to fetch message: %w", err)
 	}
 
 	if message.Deleted {
@@ -70,7 +71,7 @@ func (s *pinService) PinMessage(ctx context.Context, userID uuid.UUID, channelID
 		"is_pinned":  true,
 		"pinned_by":  userID.String(),
 	}
-	_ = s.centrifugo.Publish(ctx, channelID, event)
+	publishChannelEvent(ctx, s.centrifugo, message.ChannelType, channelID, event)
 
 	return &dto.PinMessageResponse{
 		MessageID: msgID.String(),
@@ -82,18 +83,18 @@ func (s *pinService) PinMessage(ctx context.Context, userID uuid.UUID, channelID
 // UnpinMessage sets is_pinned = false on communication_records
 func (s *pinService) UnpinMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID) (*dto.PinMessageResponse, error) {
 	// Scoped to channel members only
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
+	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+		return nil, err
 	}
 
 	var message models.CommunicationRecord
 	if err := s.db.WithContext(ctx).
 		Where("id = ? AND channel_id = ?", msgID, channelID).
 		First(&message).Error; err != nil {
-		return nil, ErrMessageNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrMessageNotFound
+		}
+		return nil, fmt.Errorf("failed to fetch message: %w", err)
 	}
 
 	if err := s.db.WithContext(ctx).
@@ -104,13 +105,13 @@ func (s *pinService) UnpinMessage(ctx context.Context, userID uuid.UUID, channel
 
 	// Broadcast unpin event via Centrifugo
 	event := map[string]interface{}{
-		"event":      "message.unpinned",
-		"channel_id": channelID,
-		"message_id": msgID.String(),
-		"is_pinned":  false,
+		"event":       "message.unpinned",
+		"channel_id":  channelID,
+		"message_id":  msgID.String(),
+		"is_pinned":   false,
 		"unpinned_by": userID.String(),
 	}
-	_ = s.centrifugo.Publish(ctx, channelID, event)
+	publishChannelEvent(ctx, s.centrifugo, message.ChannelType, channelID, event)
 
 	return &dto.PinMessageResponse{
 		MessageID: msgID.String(),
@@ -122,11 +123,8 @@ func (s *pinService) UnpinMessage(ctx context.Context, userID uuid.UUID, channel
 // ListPinnedMessages returns fast indexed list of pinned messages
 func (s *pinService) ListPinnedMessages(ctx context.Context, userID uuid.UUID, channelID string) (*dto.ListPinnedMessagesResponse, error) {
 	// Scoped to channel members only
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
+	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+		return nil, err
 	}
 
 	var records []models.CommunicationRecord
@@ -185,10 +183,11 @@ func (s *pinService) getUserNames(ctx context.Context, userIDs []uuid.UUID) map[
 		LastName  string
 	}
 	var rows []userRow
-	_ = s.db.WithContext(ctx).Table("users").Select("id, first_name, last_name").Where("id IN ?", userIDs).Scan(&rows)
+	if err := s.db.WithContext(ctx).Table("users").Select("id, first_name, last_name").Where("id IN ?", userIDs).Scan(&rows).Error; err != nil {
+		log.Printf("[PinService] failed to fetch sender names: %v", err)
+	}
 	for _, r := range rows {
 		result[r.ID] = strings.TrimSpace(r.FirstName + " " + r.LastName)
 	}
 	return result
 }
-

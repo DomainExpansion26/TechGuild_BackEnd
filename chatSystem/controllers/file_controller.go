@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"techguild-chat/dto"
@@ -38,42 +39,46 @@ func (c *FileController) UploadFileHandler(ctx context.Context, input *dto.Uploa
 		return nil, huma.Error400BadRequest("No file uploaded. Please provide a file in form field 'file'")
 	}
 
-	content, err := io.ReadAll(file)
-	if err != nil {
-		return nil, huma.Error500InternalServerError("Failed to read uploaded file: " + err.Error())
+	maxBytes := c.fileService.MaxFileSizeBytes()
+	if maxBytes > 0 && file.Size > maxBytes {
+		return nil, huma.Error400BadRequest(utils.ErrFileSizeExceeded.Error())
 	}
 
-	res, err := c.fileService.UploadFileContent(ctx, userUUID, input.ID, file.Filename, content, file.Size, file.ContentType)
+	content, err := readUploadContentLimited(file, maxBytes)
+	if err != nil {
+		if errors.Is(err, utils.ErrFileSizeExceeded) {
+			return nil, huma.Error400BadRequest(err.Error())
+		}
+		return nil, internalServerError(err)
+	}
+
+	res, err := c.fileService.UploadFileContent(ctx, userUUID, input.ID, file.Filename, content, int64(len(content)), file.ContentType)
 	if err != nil {
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		if err == utils.ErrFileTypeNotAllowed || err == utils.ErrFileSizeExceeded || err == utils.ErrEmptyFile {
+		if err == services.ErrChannelNotFound {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		if errors.Is(err, utils.ErrFileTypeNotAllowed) || errors.Is(err, utils.ErrFileSizeExceeded) || errors.Is(err, utils.ErrEmptyFile) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.UploadFileOutput{Body: *res}, nil
 }
 
-// UploadFileDirectHandler handles POST /v1/communication/channels/{id}/files when JSON payload is provided
-func (c *FileController) UploadFileDirectHandler(ctx context.Context, input *dto.UploadFileDirectInput) (*dto.UploadFileOutput, error) {
-	userUUID, err := utils.GetUserUUIDFromContext(ctx)
-	if err != nil {
-		return nil, huma.Error401Unauthorized("Unauthorized: user ID missing or invalid")
+func readUploadContentLimited(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return io.ReadAll(r)
 	}
-
-	res, err := c.fileService.UploadFileDirect(ctx, userUUID, input.ID, input.Body)
+	content, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		if err == services.ErrNotChannelMember {
-			return nil, huma.Error403Forbidden(err.Error())
-		}
-		if err == utils.ErrFileTypeNotAllowed || err == utils.ErrFileSizeExceeded || err == utils.ErrEmptyFile {
-			return nil, huma.Error400BadRequest(err.Error())
-		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, err
 	}
-
-	return &dto.UploadFileOutput{Body: *res}, nil
+	if int64(len(content)) > maxBytes {
+		return nil, utils.ErrFileSizeExceeded
+	}
+	return content, nil
 }

@@ -33,7 +33,13 @@ func (c *MessageController) GetMessagesHandler(ctx context.Context, input *dto.G
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelNotFound {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		if err == services.ErrInvalidCursor || err == services.ErrInvalidDirection {
+			return nil, huma.Error400BadRequest(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.GetMessagesOutput{Body: *res}, nil
@@ -54,10 +60,10 @@ func (c *MessageController) SendMessageHandler(ctx context.Context, input *dto.S
 		if err == services.ErrChannelNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		if err == services.ErrEmptyMessage {
+		if err == services.ErrEmptyMessage || err == services.ErrMessageTooLong || err == services.ErrInvalidMessageType || err == services.ErrInvalidReplyTo {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.SendMessageOutput{Body: *res}, nil
@@ -77,16 +83,16 @@ func (c *MessageController) EditMessageHandler(ctx context.Context, input *dto.E
 
 	res, err := c.messageService.EditMessage(ctx, userUUID, input.ID, msgUUID, input.Body)
 	if err != nil {
-		if err == services.ErrMessageEditWindowOver || err == services.ErrMessageAlreadyDeleted || err == services.ErrEmptyMessage {
+		if err == services.ErrMessageEditWindowOver || err == services.ErrMessageAlreadyDeleted || err == services.ErrEmptyMessage || err == services.ErrMessageTooLong {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
-		if err == services.ErrNotMessageAuthor {
+		if err == services.ErrNotChannelMember || err == services.ErrNotMessageAuthor {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		if err == services.ErrMessageNotFound {
+		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.EditMessageOutput{Body: *res}, nil
@@ -106,15 +112,14 @@ func (c *MessageController) DeleteMessageHandler(ctx context.Context, input *dto
 
 	res, err := c.messageService.DeleteMessage(ctx, userUUID, input.ID, msgUUID)
 	if err != nil {
-		if err == services.ErrUnauthorizedDelete {
+		if err == services.ErrNotChannelMember || err == services.ErrUnauthorizedDelete {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		if err == services.ErrMessageNotFound {
+		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.DeleteMessageOutput{Body: *res}, nil
 }
-

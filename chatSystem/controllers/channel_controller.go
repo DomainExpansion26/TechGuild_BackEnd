@@ -29,7 +29,7 @@ func (c *ChannelController) ListChannelsHandler(ctx context.Context, input *dto.
 
 	res, err := c.channelService.ListUserChannels(ctx, userUUID)
 	if err != nil {
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.ListChannelsOutput{Body: *res}, nil
@@ -44,10 +44,10 @@ func (c *ChannelController) CreateDMChannelHandler(ctx context.Context, input *d
 
 	res, err := c.channelService.CreateDMChannel(ctx, userUUID, input.Body)
 	if err != nil {
-		if err == services.ErrInvalidRecipient || err == services.ErrRecipientNotFound {
+		if err == services.ErrInvalidRecipientID || err == services.ErrInvalidRecipient || err == services.ErrRecipientNotFound {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.CreateChannelOutput{Body: *res}, nil
@@ -68,7 +68,7 @@ func (c *ChannelController) GetChannelInfoHandler(ctx context.Context, input *dt
 		if err == services.ErrChannelNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.GetChannelInfoOutput{Body: *res}, nil
@@ -86,7 +86,10 @@ func (c *ChannelController) ListChannelMembersHandler(ctx context.Context, input
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelNotFound {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.ListChannelMembersOutput{Body: *res}, nil
@@ -104,9 +107,11 @@ func (c *ChannelController) MuteChannelHandler(ctx context.Context, input *dto.M
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelNotFound {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.MuteChannelOutput{Body: *res}, nil
 }
-
