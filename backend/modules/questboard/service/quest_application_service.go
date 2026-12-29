@@ -1,9 +1,11 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"techguild-backend/apperrors"
 	authrepo "techguild-backend/modules/auth/repository"
@@ -11,6 +13,8 @@ import (
 	questboarddto "techguild-backend/modules/questboard/dto"
 	questboardrepo "techguild-backend/modules/questboard/repository"
 	"time"
+
+	chatsvc "techguild-chat/services"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -958,6 +962,18 @@ func (s *questApplicationService) AcceptApplication(userID, questID, application
 		}
 	}
 
+	chatChannelID := chat.ID.String()
+	chatCtx, cancelChat := context.WithTimeout(context.Background(), 10*time.Second)
+	chatChannel, chatErr := chatsvc.NewChannelService(postgres.DB, nil).AutoCreateQuestChannel(
+		chatCtx, quest.ID, userUUID, app.PartyID, &app.FreelancerID, quest.Title,
+	)
+	cancelChat()
+	if chatErr != nil {
+		log.Printf("[QuestApplicationService] failed to auto-create chat channel for quest %s: %v", quest.ID, chatErr)
+	} else if chatChannel != nil {
+		chatChannelID = chatChannel.ID
+	}
+
 	resp := &questboarddto.AcceptApplicationResponse{
 		ApplicationID:     app.ID.String(),
 		QuestID:           quest.ID.String(),
@@ -965,7 +981,7 @@ func (s *questApplicationService) AcceptApplication(userID, questID, application
 		FreelancerName:    strings.TrimSpace(app.Freelancer.FirstName + " " + app.Freelancer.LastName),
 		ApplicationStatus: string(app.Status),
 		QuestStatus:       string(quest.Status),
-		ChatChannelID:     chat.ID.String(),
+		ChatChannelID:     chatChannelID,
 		AutoRejectedCount: len(otherApps),
 		AcceptedAt:        now,
 		IsAgency:          app.PartyID != nil,

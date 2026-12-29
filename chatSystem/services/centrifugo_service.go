@@ -16,6 +16,7 @@ import (
 	"techguild-chat/models"
 	"techguild-chat/utils"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -98,6 +99,17 @@ func (s *centrifugoService) Publish(ctx context.Context, channel string, data in
 
 // CheckSubscribePermission verifies if the connecting user is an active member of the channel
 func (s *centrifugoService) CheckSubscribePermission(ctx context.Context, userIDStr string, channel string) (*dto.CentrifugoSubscribeProxyResponse, error) {
+	userUUID, err := uuid.Parse(strings.TrimSpace(userIDStr))
+	if err != nil {
+		return &dto.CentrifugoSubscribeProxyResponse{
+			Error: &dto.CentrifugoProxyError{
+				Code:    1000,
+				Message: "Permission denied: invalid user ID",
+			},
+		}, nil
+	}
+
+	channel = strings.TrimSpace(channel)
 	// Normalize channel name (e.g., "quest:uuid" -> "uuid", "dm:uuid" -> "uuid", "channel_id")
 	channelID := channel
 	if parts := strings.SplitN(channel, ":", 2); len(parts) == 2 {
@@ -105,15 +117,15 @@ func (s *centrifugoService) CheckSubscribePermission(ctx context.Context, userID
 	}
 
 	var member models.ChannelMember
-	err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userIDStr).
+	err = s.db.WithContext(ctx).
+		Where("channel_id = ? AND user_id = ?", channelID, userUUID).
 		First(&member).Error
 
 	if err != nil {
 		// Also check with raw channel if different
 		if channelID != channel {
 			err = s.db.WithContext(ctx).
-				Where("channel_id = ? AND user_id = ?", channel, userIDStr).
+				Where("channel_id = ? AND user_id = ?", channel, userUUID).
 				First(&member).Error
 		}
 	}
@@ -133,4 +145,3 @@ func (s *centrifugoService) CheckSubscribePermission(ctx context.Context, userID
 		Result: &dto.CentrifugoProxyResult{},
 	}, nil
 }
-

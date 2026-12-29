@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"unicode/utf8"
 
 	"techguild-chat/dto"
 	"techguild-chat/models"
@@ -13,9 +15,19 @@ import (
 	"gorm.io/gorm"
 )
 
+const maxSearchQueryLength = 200
+
 var (
-	ErrEmptySearchQuery = errors.New("search query 'q' cannot be empty")
+	ErrEmptySearchQuery   = errors.New("search query 'q' cannot be empty")
+	ErrSearchQueryTooLong = errors.New("search query 'q' exceeds maximum length of 200 characters")
 )
+
+func escapeLikePattern(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `%`, `\%`)
+	value = strings.ReplaceAll(value, `_`, `\_`)
+	return value
+}
 
 type SearchService interface {
 	SearchMessages(ctx context.Context, userID uuid.UUID, query string, channelID string, limit, offset int) (*dto.SearchMessagesResponse, error)
@@ -34,6 +46,9 @@ func (s *searchService) SearchMessages(ctx context.Context, userID uuid.UUID, qu
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, ErrEmptySearchQuery
+	}
+	if utf8.RuneCountInString(query) > maxSearchQueryLength {
+		return nil, ErrSearchQueryTooLong
 	}
 
 	if limit <= 0 {
@@ -63,8 +78,11 @@ func (s *searchService) SearchMessages(ctx context.Context, userID uuid.UUID, qu
 		}, nil
 	}
 
-	// If channelID is specified, check if user is a member of that specific channel
+	// If channelID is specified, check channel existence and user membership
 	if channelID != "" {
+		if err := ensureChannelExists(ctx, s.db, channelID); err != nil {
+			return nil, err
+		}
 		isMember := false
 		for _, cid := range allowedChannelIDs {
 			if cid == channelID {
@@ -78,12 +96,17 @@ func (s *searchService) SearchMessages(ctx context.Context, userID uuid.UUID, qu
 		allowedChannelIDs = []string{channelID}
 	}
 
-	// 2. Query messages matching keyword (case-insensitive ILIKE)
+	// 2. Query messages matching the keyword. PostgreSQL uses the GIN-indexed
+	//    tsvector expression; non-Postgres drivers keep the ILIKE fallback.
 	dbQuery := s.db.WithContext(ctx).
 		Table("communication_records cr").
 		Joins("JOIN chat_channels cc ON cc.id = cr.channel_id").
-		Where("cr.channel_id IN ? AND cr.deleted = false", allowedChannelIDs).
-		Where("cr.content_text ILIKE ?", "%"+query+"%")
+		Where("cr.channel_id IN ? AND cr.deleted = false", allowedChannelIDs)
+	if s.db.Dialector.Name() == "postgres" {
+		dbQuery = dbQuery.Where("to_tsvector('simple', cr.content_text) @@ plainto_tsquery('simple', ?)", query)
+	} else {
+		dbQuery = dbQuery.Where("cr.content_text ILIKE ? ESCAPE '\\'", "%"+escapeLikePattern(query)+"%")
+	}
 
 	var total int64
 	if err := dbQuery.Count(&total).Error; err != nil {
@@ -162,10 +185,11 @@ func (s *searchService) getUserNames(ctx context.Context, userIDs []uuid.UUID) m
 		LastName  string
 	}
 	var rows []userRow
-	_ = s.db.WithContext(ctx).Table("users").Select("id, first_name, last_name").Where("id IN ?", userIDs).Scan(&rows)
+	if err := s.db.WithContext(ctx).Table("users").Select("id, first_name, last_name").Where("id IN ?", userIDs).Scan(&rows).Error; err != nil {
+		log.Printf("[SearchService] failed to fetch sender names: %v", err)
+	}
 	for _, r := range rows {
 		result[r.ID] = strings.TrimSpace(r.FirstName + " " + r.LastName)
 	}
 	return result
 }
-
