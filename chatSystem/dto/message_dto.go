@@ -66,7 +66,7 @@ type GetMessagesOutput struct {
 // SendMessageRequest input payload for sending a chat message
 type SendMessageRequest struct {
 	ContentText string                 `json:"content_text" required:"true" doc:"Message text content" example:"Hello team, here is the updated plan."`
-	MessageType string                 `json:"message_type,omitempty" doc:"Message type: text, file_share, system_message" example:"text"`
+	MessageType string                 `json:"message_type,omitempty" doc:"Message type: text, file_share" example:"text"`
 	ReplyToID   *string                `json:"reply_to_id,omitempty" doc:"Optional ID of the message being replied to" example:"123e4567-e89b-12d3-a456-426614174000"`
 	ContentRef  *string                `json:"content_ref,omitempty" doc:"Optional URL or storage reference for attachments"`
 	Metadata    map[string]interface{} `json:"metadata,omitempty"`

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"techguild-chat/dto"
 	"techguild-chat/models"
@@ -17,14 +19,43 @@ import (
 	"gorm.io/gorm"
 )
 
+const maxMessageContentLength = 4000
+
 var (
-	ErrMessageNotFound      = errors.New("message not found")
+	ErrMessageNotFound       = errors.New("message not found")
 	ErrMessageEditWindowOver = errors.New("messages can only be edited within 5 minutes of sending")
 	ErrMessageAlreadyDeleted = errors.New("cannot edit a deleted message")
 	ErrNotMessageAuthor      = errors.New("only the author can edit this message")
 	ErrUnauthorizedDelete    = errors.New("unauthorized: only the author or a channel admin can delete this message")
 	ErrEmptyMessage          = errors.New("message text cannot be empty")
+	ErrMessageTooLong        = errors.New("message text exceeds maximum length of 4000 characters")
+	ErrInvalidMessageType    = errors.New("message_type must be 'text' or 'file_share'")
+	ErrInvalidReplyTo        = errors.New("invalid reply_to_id: must reference an existing non-deleted message in this channel")
+	ErrInvalidCursor         = errors.New("invalid cursor")
+	ErrInvalidDirection      = errors.New("direction must be 'before' or 'after'")
 )
+
+func validateMessageText(text string) (string, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", ErrEmptyMessage
+	}
+	if utf8.RuneCountInString(text) > maxMessageContentLength {
+		return "", ErrMessageTooLong
+	}
+	return text, nil
+}
+
+func normalizeMessageDirection(direction string) (string, error) {
+	direction = strings.ToLower(strings.TrimSpace(direction))
+	if direction == "" {
+		return "before", nil
+	}
+	if direction != "before" && direction != "after" {
+		return "", ErrInvalidDirection
+	}
+	return direction, nil
+}
 
 type MessageService interface {
 	SendMessage(ctx context.Context, userID uuid.UUID, channelID string, req dto.SendMessageRequest) (*dto.MessageResponse, error)
@@ -47,43 +78,54 @@ func NewMessageService(db *gorm.DB, centrifugo CentrifugoService) MessageService
 
 // SendMessage validates membership, persists message, and broadcasts via Centrifugo
 func (s *messageService) SendMessage(ctx context.Context, userID uuid.UUID, channelID string, req dto.SendMessageRequest) (*dto.MessageResponse, error) {
-	if strings.TrimSpace(req.ContentText) == "" && req.ContentRef == nil {
+	contentText := strings.TrimSpace(req.ContentText)
+	if contentText == "" && req.ContentRef == nil {
 		return nil, ErrEmptyMessage
 	}
-
-	// 1. Validate user is member of channel
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
+	if utf8.RuneCountInString(contentText) > maxMessageContentLength {
+		return nil, ErrMessageTooLong
 	}
 
-	// 2. Fetch channel metadata
-	var channel models.ChatChannel
-	if err := s.db.WithContext(ctx).Where("id = ?", channelID).First(&channel).Error; err != nil {
-		return nil, ErrChannelNotFound
+	// 1. Validate channel exists and user is member of channel
+	channel, _, err := requireChannelAccess(ctx, s.db, channelID, userID)
+	if err != nil {
+		return nil, err
 	}
 
 	msgType := models.MessageTypeText
 	if req.MessageType != "" {
+		if req.MessageType != string(models.MessageTypeText) && req.MessageType != string(models.MessageTypeFileShare) {
+			return nil, ErrInvalidMessageType
+		}
 		msgType = models.MessageType(req.MessageType)
 	}
 
 	var replyUUID *uuid.UUID
-	if req.ReplyToID != nil && *req.ReplyToID != "" {
-		parsed, err := uuid.Parse(*req.ReplyToID)
-		if err == nil {
-			replyUUID = &parsed
+	if req.ReplyToID != nil && strings.TrimSpace(*req.ReplyToID) != "" {
+		parsed, err := uuid.Parse(strings.TrimSpace(*req.ReplyToID))
+		if err != nil {
+			return nil, ErrInvalidReplyTo
 		}
+		var replyTarget models.CommunicationRecord
+		if err := s.db.WithContext(ctx).
+			Select("id").
+			Where("id = ? AND channel_id = ? AND deleted = false", parsed, channelID).
+			First(&replyTarget).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrInvalidReplyTo
+			}
+			return nil, fmt.Errorf("failed to validate reply_to_id: %w", err)
+		}
+		replyUUID = &parsed
 	}
 
 	var metaJSON datatypes.JSON
 	if req.Metadata != nil {
 		raw, err := json.Marshal(req.Metadata)
-		if err == nil {
-			metaJSON = raw
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode message metadata: %w", err)
 		}
+		metaJSON = raw
 	}
 
 	now := time.Now().UTC()
@@ -96,7 +138,7 @@ func (s *messageService) SendMessage(ctx context.Context, userID uuid.UUID, chan
 		ChannelType: channel.Type,
 		ReplyToID:   replyUUID,
 		ContentRef:  req.ContentRef,
-		ContentText: strings.TrimSpace(req.ContentText),
+		ContentText: contentText,
 		MessageType: msgType,
 		Metadata:    metaJSON,
 		IsPinned:    false,
@@ -109,17 +151,19 @@ func (s *messageService) SendMessage(ctx context.Context, userID uuid.UUID, chan
 		var otherMember models.ChannelMember
 		if err := s.db.WithContext(ctx).
 			Where("channel_id = ? AND user_id != ?", channelID, userID).
-			First(&otherMember).Error; err == nil {
+			First(&otherMember).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("failed to fetch DM recipient: %w", err)
+		} else if err == nil {
 			record.ToUserID = &otherMember.UserID
 		}
 	}
 
 	// 3. Save to database & touch channel updated_at
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&record).Error; err != nil {
 			return err
 		}
-		return tx.Model(&channel).Update("updated_at", now).Error
+		return tx.Model(channel).Update("updated_at", now).Error
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to save message: %w", err)
@@ -135,20 +179,21 @@ func (s *messageService) SendMessage(ctx context.Context, userID uuid.UUID, chan
 		"event":   "message.created",
 		"message": resp,
 	}
-	_ = s.centrifugo.Publish(ctx, channelID, event)
-	_ = s.centrifugo.Publish(ctx, fmt.Sprintf("%s:%s", channel.Type, channelID), event)
+	publishChannelEvent(ctx, s.centrifugo, channel.Type, channelID, event)
 
 	return resp, nil
 }
 
 // GetMessages retrieves paginated, cursor-based message history
 func (s *messageService) GetMessages(ctx context.Context, userID uuid.UUID, channelID string, cursor string, limit int, direction string) (*dto.GetMessagesResponse, error) {
-	// Validate channel membership
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
+	// Validate channel exists and user is a member
+	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+		return nil, err
+	}
+
+	direction, err := normalizeMessageDirection(direction)
+	if err != nil {
+		return nil, err
 	}
 
 	if limit <= 0 {
@@ -164,16 +209,21 @@ func (s *messageService) GetMessages(ctx context.Context, userID uuid.UUID, chan
 	// Cursor pagination
 	if cursor != "" {
 		cData, err := utils.DecodeCursor(cursor)
-		if err == nil && cData != nil {
-			if direction == "after" {
-				query = query.Where("(created_at > ?) OR (created_at = ? AND id > ?)", cData.CreatedAt, cData.CreatedAt, cData.ID)
-			} else {
-				query = query.Where("(created_at < ?) OR (created_at = ? AND id < ?)", cData.CreatedAt, cData.CreatedAt, cData.ID)
-			}
+		if err != nil || cData == nil {
+			return nil, ErrInvalidCursor
+		}
+		if direction == "after" {
+			query = query.Where("(created_at > ?) OR (created_at = ? AND id > ?)", cData.CreatedAt, cData.CreatedAt, cData.ID)
+		} else {
+			query = query.Where("(created_at < ?) OR (created_at = ? AND id < ?)", cData.CreatedAt, cData.CreatedAt, cData.ID)
 		}
 	}
 
-	query = query.Order("created_at DESC, id DESC").Limit(limit + 1)
+	order := "created_at DESC, id DESC"
+	if direction == "after" {
+		order = "created_at ASC, id ASC"
+	}
+	query = query.Order(order).Limit(limit + 1)
 
 	var records []models.CommunicationRecord
 	if err := query.Find(&records).Error; err != nil {
@@ -227,15 +277,23 @@ func (s *messageService) GetMessages(ctx context.Context, userID uuid.UUID, chan
 
 // EditMessage allows author to edit message within 5 minutes of sending
 func (s *messageService) EditMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID, req dto.EditMessageRequest) (*dto.MessageResponse, error) {
-	if strings.TrimSpace(req.ContentText) == "" {
-		return nil, ErrEmptyMessage
+	contentText, err := validateMessageText(req.ContentText)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+		return nil, err
 	}
 
 	var record models.CommunicationRecord
 	if err := s.db.WithContext(ctx).
 		Where("id = ? AND channel_id = ?", msgID, channelID).
 		First(&record).Error; err != nil {
-		return nil, ErrMessageNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrMessageNotFound
+		}
+		return nil, fmt.Errorf("failed to fetch message: %w", err)
 	}
 
 	if record.Deleted {
@@ -254,24 +312,31 @@ func (s *messageService) EditMessage(ctx context.Context, userID uuid.UUID, chan
 	// Preserve original text in metadata
 	var meta map[string]interface{}
 	if len(record.Metadata) > 0 {
-		_ = json.Unmarshal(record.Metadata, &meta)
+		if err := json.Unmarshal(record.Metadata, &meta); err != nil {
+			return nil, fmt.Errorf("failed to decode message metadata: %w", err)
+		}
 	}
 	if meta == nil {
 		meta = make(map[string]interface{})
 	}
 
+	if _, exists := meta["original_text"]; !exists {
+		meta["original_text"] = record.ContentText
+	}
 	history, _ := meta["edit_history"].([]interface{})
 	history = append(history, map[string]interface{}{
 		"text":      record.ContentText,
 		"edited_at": time.Now().UTC(),
 	})
-	meta["original_text"] = record.ContentText
 	meta["edit_history"] = history
 
-	newMetaBytes, _ := json.Marshal(meta)
+	newMetaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode message metadata: %w", err)
+	}
 	now := time.Now().UTC()
 
-	record.ContentText = strings.TrimSpace(req.ContentText)
+	record.ContentText = contentText
 	record.EditedAt = &now
 	record.Metadata = newMetaBytes
 
@@ -287,29 +352,40 @@ func (s *messageService) EditMessage(ctx context.Context, userID uuid.UUID, chan
 		"event":   "message.edited",
 		"message": resp,
 	}
-	_ = s.centrifugo.Publish(ctx, channelID, event)
+	publishChannelEvent(ctx, s.centrifugo, record.ChannelType, channelID, event)
 
 	return resp, nil
 }
 
 // DeleteMessage performs soft delete with tombstone (for audit continuity)
 func (s *messageService) DeleteMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID) (*dto.DeleteMessageResponse, error) {
+	_, member, err := requireChannelAccess(ctx, s.db, channelID, userID)
+	if err != nil {
+		return nil, err
+	}
+
 	var record models.CommunicationRecord
 	if err := s.db.WithContext(ctx).
 		Where("id = ? AND channel_id = ?", msgID, channelID).
 		First(&record).Error; err != nil {
-		return nil, ErrMessageNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrMessageNotFound
+		}
+		return nil, fmt.Errorf("failed to fetch message: %w", err)
 	}
 
 	// Check if author or channel admin/leader
-	if record.FromUserID != userID {
-		var member models.ChannelMember
-		err := s.db.WithContext(ctx).
-			Where("channel_id = ? AND user_id = ?", channelID, userID).
-			First(&member).Error
-		if err != nil || (member.Role != models.MemberRoleLeader && member.Role != models.MemberRoleAdmin) {
-			return nil, ErrUnauthorizedDelete
-		}
+	if record.FromUserID != userID && member.Role != models.MemberRoleLeader && member.Role != models.MemberRoleAdmin {
+		return nil, ErrUnauthorizedDelete
+	}
+
+	// Idempotent delete: already deleted messages are not updated or rebroadcast
+	if record.Deleted {
+		return &dto.DeleteMessageResponse{
+			MessageID: msgID.String(),
+			Message:   "Message deleted successfully",
+			Tombstone: true,
+		}, nil
 	}
 
 	// Soft delete with tombstone
@@ -326,7 +402,7 @@ func (s *messageService) DeleteMessage(ctx context.Context, userID uuid.UUID, ch
 		"message_id": msgID.String(),
 		"tombstone":  true,
 	}
-	_ = s.centrifugo.Publish(ctx, channelID, event)
+	publishChannelEvent(ctx, s.centrifugo, record.ChannelType, channelID, event)
 
 	return &dto.DeleteMessageResponse{
 		MessageID: msgID.String(),
@@ -339,7 +415,9 @@ func (s *messageService) DeleteMessage(ctx context.Context, userID uuid.UUID, ch
 func (s *messageService) toMessageResponse(r *models.CommunicationRecord, senderName string, currentUserID uuid.UUID) *dto.MessageResponse {
 	var meta map[string]interface{}
 	if len(r.Metadata) > 0 {
-		_ = json.Unmarshal(r.Metadata, &meta)
+		if err := json.Unmarshal(r.Metadata, &meta); err != nil {
+			log.Printf("[MessageService] failed to decode metadata for message %s: %v", r.ID, err)
+		}
 	}
 
 	return &dto.MessageResponse{
@@ -367,7 +445,9 @@ func (s *messageService) getUserFullName(ctx context.Context, userID uuid.UUID) 
 		LastName  string
 	}
 	var u userSimple
-	_ = s.db.WithContext(ctx).Table("users").Select("first_name, last_name").Where("id = ?", userID).Scan(&u)
+	if err := s.db.WithContext(ctx).Table("users").Select("first_name, last_name").Where("id = ?", userID).Scan(&u).Error; err != nil {
+		log.Printf("[MessageService] failed to fetch sender name: %v", err)
+	}
 	return strings.TrimSpace(u.FirstName + " " + u.LastName)
 }
 
@@ -383,7 +463,9 @@ func (s *messageService) getUserNames(ctx context.Context, userIDs []uuid.UUID) 
 		LastName  string
 	}
 	var rows []userRow
-	_ = s.db.WithContext(ctx).Table("users").Select("id, first_name, last_name").Where("id IN ?", userIDs).Scan(&rows)
+	if err := s.db.WithContext(ctx).Table("users").Select("id, first_name, last_name").Where("id IN ?", userIDs).Scan(&rows).Error; err != nil {
+		log.Printf("[MessageService] failed to fetch sender names: %v", err)
+	}
 	for _, r := range rows {
 		result[r.ID] = strings.TrimSpace(r.FirstName + " " + r.LastName)
 	}
@@ -397,7 +479,9 @@ func (s *messageService) getMessageReactions(ctx context.Context, msgIDs []uuid.
 	}
 
 	var reactions []models.MessageReaction
-	_ = s.db.WithContext(ctx).Where("message_id IN ?", msgIDs).Find(&reactions)
+	if err := s.db.WithContext(ctx).Where("message_id IN ?", msgIDs).Find(&reactions).Error; err != nil {
+		log.Printf("[MessageService] failed to fetch message reactions: %v", err)
+	}
 
 	type emojiGroup struct {
 		users []uuid.UUID
@@ -435,4 +519,3 @@ func (s *messageService) getMessageReactions(ctx context.Context, msgIDs []uuid.
 
 	return result
 }
-

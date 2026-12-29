@@ -55,7 +55,7 @@ func registerAllRoutes(api huma.API) {
 	// ChatSystem (techguild-chat): the same 18 /v1/communication/* endpoints
 	// main() wires. A nil redis client and nil controllers are fine here —
 	// no handler or middleware body runs during spec rendering.
-	chatroutes.RegisterCommunicationRoutes(api, nil, nil, nil, nil, nil, nil, nil, nil)
+	chatroutes.RegisterCommunicationRoutes(api, nil, "", nil, nil, nil, nil, nil, nil, nil)
 }
 
 func buildTestAPI(t *testing.T) huma.API {

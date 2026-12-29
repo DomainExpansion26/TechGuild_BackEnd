@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -21,8 +22,7 @@ import (
 
 type FileService interface {
 	UploadFileContent(ctx context.Context, userID uuid.UUID, channelID string, filename string, content []byte, size int64, contentType string) (*dto.UploadFileResponse, error)
-	UploadFileDirect(ctx context.Context, userID uuid.UUID, channelID string, req dto.UploadFileDirectRequest) (*dto.UploadFileResponse, error)
-	GeneratePresignedUploadURL(ctx context.Context, userID uuid.UUID, channelID string, req dto.PresignedURLRequest) (*dto.PresignedURLResponse, error)
+	MaxFileSizeBytes() int64
 }
 
 type fileService struct {
@@ -37,8 +37,33 @@ func NewFileService(cfg *config.Config, db *gorm.DB, centrifugo CentrifugoServic
 		cfg:          cfg,
 		db:           db,
 		centrifugo:   centrifugo,
-		virusScanner: &utils.DefaultVirusScanner{},
+		virusScanner: newVirusScanner(cfg),
 	}
+}
+
+func newVirusScanner(cfg *config.Config) utils.VirusScanHook {
+	if strings.TrimSpace(cfg.ClamAVAddr) != "" {
+		return utils.NewClamAVScanner(cfg.ClamAVAddr, 15*time.Second)
+	}
+	if isDevelopmentAppEnv(cfg.AppEnv) {
+		log.Println("[FileService] CLAMAV_ADDR not set; using development-only virus scanner")
+		return &utils.DevelopmentVirusScanner{}
+	}
+	return &utils.UnavailableVirusScanner{Reason: "CLAMAV_ADDR is not configured"}
+}
+
+func (s *fileService) MaxFileSizeBytes() int64 {
+	if s.cfg == nil || s.cfg.MaxFileSizeBytes <= 0 {
+		return 25 * 1024 * 1024
+	}
+	return s.cfg.MaxFileSizeBytes
+}
+
+func isDevelopmentAppEnv(appEnv string) bool {
+	if strings.TrimSpace(appEnv) == "" {
+		return false
+	}
+	return config.IsDevelopmentEnv(appEnv, os.Getenv("GIN_MODE"))
 }
 
 // UploadFileContent handles file content upload, validates extension/size, scans, stores, and broadcasts
@@ -47,22 +72,19 @@ func (s *fileService) UploadFileContent(ctx context.Context, userID uuid.UUID, c
 		return nil, utils.ErrEmptyFile
 	}
 
-	if size <= 0 {
-		size = int64(len(content))
-	}
-
 	// 1. Scoped to channel members only
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
-	}
-
-	// 2. Validate file type and size
-	if err := utils.ValidateFile(filename, size, s.cfg.MaxFileSizeBytes); err != nil {
+	channel, _, err := requireChannelAccess(ctx, s.db, channelID, userID)
+	if err != nil {
 		return nil, err
 	}
+
+	// 2. Validate actual file content size and sniff MIME type against extension
+	sniffedType, err := utils.ValidateFileContent(filename, content, s.cfg.MaxFileSizeBytes)
+	if err != nil {
+		return nil, err
+	}
+	size = int64(len(content))
+	contentType = sniffedType
 
 	// 3. Virus scanning hook (flagged open item in PDF)
 	isClean, threatDetails, err := s.virusScanner.ScanFile(filename, content)
@@ -71,88 +93,35 @@ func (s *fileService) UploadFileContent(ctx context.Context, userID uuid.UUID, c
 		return nil, fmt.Errorf("file rejected by virus scan: %s", threatDetails)
 	}
 
-	// 4. Store file (R2 or persistent uploads folder)
+	// 4. Store file in R2 (local disk is development-only fallback)
 	fileExt := strings.ToLower(filepath.Ext(filename))
-	uniqueFileName := fmt.Sprintf("%s-%s%s", uuid.New().String(), filepath.Base(filename), fileExt)
-	fileURL := s.persistFile(uniqueFileName, content)
-
-	if contentType == "" {
-		contentType = "application/octet-stream"
+	fileURL, err := s.persistFile(ctx, channelID, fileExt, content, contentType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to persist file: %w", err)
 	}
 
 	// 5. Record message in communication_records
-	return s.createFileShareRecord(ctx, userID, channelID, filename, fileURL, size, contentType)
+	return s.createFileShareRecord(ctx, userID, channel, filename, fileURL, size, contentType)
 }
 
-// UploadFileDirect handles file share when file URL was already generated via R2 presigned upload
-func (s *fileService) UploadFileDirect(ctx context.Context, userID uuid.UUID, channelID string, req dto.UploadFileDirectRequest) (*dto.UploadFileResponse, error) {
-	// 1. Scoped to channel members only
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
-	}
-
-	// 2. Validate file type and size
-	if err := utils.ValidateFile(req.FileName, req.FileSize, s.cfg.MaxFileSizeBytes); err != nil {
-		return nil, err
-	}
-
-	fileURL := req.FileURL
-	if fileURL == "" {
-		fileURL = fmt.Sprintf("%s/%s/%s", s.cfg.R2PublicURL, channelID, req.FileName)
-	}
-
-	contentType := req.ContentType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-
-	return s.createFileShareRecord(ctx, userID, channelID, req.FileName, fileURL, req.FileSize, contentType)
-}
-
-// GeneratePresignedUploadURL generates an upload target URL for R2
-func (s *fileService) GeneratePresignedUploadURL(ctx context.Context, userID uuid.UUID, channelID string, req dto.PresignedURLRequest) (*dto.PresignedURLResponse, error) {
-	var member models.ChannelMember
-	if err := s.db.WithContext(ctx).
-		Where("channel_id = ? AND user_id = ?", channelID, userID).
-		First(&member).Error; err != nil {
-		return nil, ErrNotChannelMember
-	}
-
-	if err := utils.ValidateFile(req.FileName, req.FileSize, s.cfg.MaxFileSizeBytes); err != nil {
-		return nil, err
-	}
-
-	fileExt := strings.ToLower(filepath.Ext(req.FileName))
-	objectKey := fmt.Sprintf("chats/%s/%s%s", channelID, uuid.New().String(), fileExt)
-
-	uploadURL := fmt.Sprintf("%s/%s/%s", s.cfg.R2PublicURL, s.cfg.R2BucketName, objectKey)
-	publicURL := fmt.Sprintf("%s/%s", s.cfg.R2PublicURL, objectKey)
-
-	return &dto.PresignedURLResponse{
-		UploadURL: uploadURL,
-		PublicURL: publicURL,
-		ExpiresIn: 900,
-	}, nil
-}
-
-func (s *fileService) createFileShareRecord(ctx context.Context, userID uuid.UUID, channelID string, fileName, fileURL string, fileSize int64, contentType string) (*dto.UploadFileResponse, error) {
-	var channel models.ChatChannel
-	if err := s.db.WithContext(ctx).Where("id = ?", channelID).First(&channel).Error; err != nil {
-		return nil, ErrChannelNotFound
-	}
-
+func (s *fileService) createFileShareRecord(ctx context.Context, userID uuid.UUID, channel *models.ChatChannel, fileName, fileURL string, fileSize int64, contentType string) (*dto.UploadFileResponse, error) {
 	now := time.Now().UTC()
-	metaJSON := datatypes.JSON([]byte(fmt.Sprintf(`{"file_name":%q,"file_size":%d,"content_type":%q}`, fileName, fileSize, contentType)))
+	metaBytes, err := json.Marshal(map[string]interface{}{
+		"file_name":    fileName,
+		"file_size":    fileSize,
+		"content_type": contentType,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode file metadata: %w", err)
+	}
+	metaJSON := datatypes.JSON(metaBytes)
 
 	record := models.CommunicationRecord{
 		ID:          uuid.New(),
 		QuestID:     channel.QuestID,
 		PartyID:     channel.PartyID,
 		FromUserID:  userID,
-		ChannelID:   channelID,
+		ChannelID:   channel.ID,
 		ChannelType: channel.Type,
 		ContentRef:  &fileURL,
 		ContentText: fileName,
@@ -191,7 +160,7 @@ func (s *fileService) createFileShareRecord(ctx context.Context, userID uuid.UUI
 		"event":   "message.created",
 		"message": msgResp,
 	}
-	_ = s.centrifugo.Publish(ctx, channelID, event)
+	publishChannelEvent(ctx, s.centrifugo, channel.Type, channel.ID, event)
 
 	return &dto.UploadFileResponse{
 		MessageID:   record.ID.String(),
@@ -203,19 +172,38 @@ func (s *fileService) createFileShareRecord(ctx context.Context, userID uuid.UUI
 	}, nil
 }
 
-func (s *fileService) persistFile(uniqueFileName string, content []byte) string {
-	uploadsDir := "./uploads/chat"
-	_ = os.MkdirAll(uploadsDir, 0755)
+func (s *fileService) persistFile(ctx context.Context, channelID, fileExt string, content []byte, contentType string) (string, error) {
+	objectKey := fmt.Sprintf("chats/%s/%s%s", channelID, uuid.New().String(), fileExt)
 
+	if s.r2Configured() {
+		if err := s.putR2Object(ctx, objectKey, content, contentType); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(s.cfg.R2PublicURL) == "" {
+			return "", fmt.Errorf("R2_PUBLIC_URL is not configured")
+		}
+		return fmt.Sprintf("%s/%s", strings.TrimSuffix(s.cfg.R2PublicURL, "/"), objectKey), nil
+	}
+	if s.r2PartiallyConfigured() {
+		return "", fmt.Errorf("incomplete R2 credentials configuration")
+	}
+	// Development fallback when R2 credentials are unset; production requires R2.
+	if !isDevelopmentAppEnv(s.cfg.AppEnv) {
+		return "", fmt.Errorf("R2 storage credentials are not configured")
+	}
+
+	uploadsDir := "./uploads/chat"
+	if err := os.MkdirAll(uploadsDir, 0755); err != nil {
+		return "", fmt.Errorf("create uploads directory: %w", err)
+	}
+
+	uniqueFileName := filepath.Base(objectKey)
 	filePath := filepath.Join(uploadsDir, uniqueFileName)
 	if err := os.WriteFile(filePath, content, 0644); err != nil {
-		log.Printf("[FileService] Warning: could not write local copy of %s: %v", uniqueFileName, err)
+		return "", fmt.Errorf("write file: %w", err)
 	}
 
-	if s.cfg.R2PublicURL != "" {
-		return fmt.Sprintf("%s/uploads/chat/%s", strings.TrimSuffix(s.cfg.R2PublicURL, "/"), uniqueFileName)
-	}
-	return fmt.Sprintf("/uploads/chat/%s", uniqueFileName)
+	return fmt.Sprintf("/uploads/chat/%s", uniqueFileName), nil
 }
 
 func (s *fileService) getUserFullName(ctx context.Context, userID uuid.UUID) string {
@@ -224,6 +212,8 @@ func (s *fileService) getUserFullName(ctx context.Context, userID uuid.UUID) str
 		LastName  string
 	}
 	var u userSimple
-	_ = s.db.WithContext(ctx).Table("users").Select("first_name, last_name").Where("id = ?", userID).Scan(&u)
+	if err := s.db.WithContext(ctx).Table("users").Select("first_name, last_name").Where("id = ?", userID).Scan(&u).Error; err != nil {
+		log.Printf("[FileService] failed to fetch sender name: %v", err)
+	}
 	return strings.TrimSpace(u.FirstName + " " + u.LastName)
 }

@@ -29,15 +29,17 @@ func (c *SearchController) SearchMessagesHandler(ctx context.Context, input *dto
 
 	res, err := c.searchService.SearchMessages(ctx, userUUID, input.Q, input.ChannelID, input.Limit, input.Offset)
 	if err != nil {
-		if err == services.ErrEmptySearchQuery {
+		if err == services.ErrEmptySearchQuery || err == services.ErrSearchQueryTooLong {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelNotFound {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.SearchMessagesOutput{Body: *res}, nil
 }
-
