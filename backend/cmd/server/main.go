@@ -231,6 +231,7 @@ func main() {
 	searchService := chatsvc.NewSearchService(postgres.DB)
 
 	channelController := chatctl.NewChannelController(channelService)
+	temporaryChannelController := chatctl.NewTemporaryChannelController(channelService)
 	messageController := chatctl.NewMessageController(messageService)
 	fileController := chatctl.NewFileController(fileService)
 	reactionController := chatctl.NewReactionController(reactionService)
@@ -284,9 +285,9 @@ func main() {
 
 	paymentsrt.RegisterWebhookRoutes(api, webhookController)
 
-	// ChatSystem (techguild-chat): 18 /v1/communication/* endpoints
+	// ChatSystem (techguild-chat): 20 /v1/communication/* endpoints
 	chatroutes.RegisterCommunicationRoutes(api, postgres.RedisDB, chatCfg.CentrifugoProxySecret,
-		channelController, messageController, fileController,
+		channelController, temporaryChannelController, messageController, fileController,
 		reactionController, pinController, searchController, centrifugoController,
 		chatroutes.RateLimitConfig{
 			MessagesPerMin: chatCfg.RateLimitMessagesPerMin,

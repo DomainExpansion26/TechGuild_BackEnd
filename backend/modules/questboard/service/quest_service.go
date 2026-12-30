@@ -684,6 +684,7 @@ func (s *questService) RejectQuest(userID string, questID string, req questboard
 		EntityID: quest.ID.String(),
 		Metadata: datatypes.JSON(meta),
 	})
+	closeTemporaryChatsForQuest(quest.ID)
 
 	message := "Quest has been cancelled successfully"
 	switch {

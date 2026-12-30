@@ -60,6 +60,9 @@ func (c *MessageController) SendMessageHandler(ctx context.Context, input *dto.S
 		if err == services.ErrChannelNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		if err == services.ErrEmptyMessage || err == services.ErrMessageTooLong || err == services.ErrInvalidMessageType || err == services.ErrInvalidReplyTo {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
@@ -92,6 +95,9 @@ func (c *MessageController) EditMessageHandler(ctx context.Context, input *dto.E
 		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		return nil, internalServerError(err)
 	}
 
@@ -117,6 +123,9 @@ func (c *MessageController) DeleteMessageHandler(ctx context.Context, input *dto
 		}
 		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
+		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
 		}
 		return nil, internalServerError(err)
 	}
