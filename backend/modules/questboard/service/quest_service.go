@@ -743,6 +743,7 @@ func (s *questService) RejectQuest(userID string, questID string, req questboard
 		EntityID: quest.ID.String(),
 		Metadata: datatypes.JSON(meta),
 	})
+	closeTemporaryChatsForQuest(quest.ID)
 	_ = s.questRepo.CreateQuestActivity(&models.QuestActivity{
 		QuestID:     quest.ID,
 		ActorID:     clientUUID,

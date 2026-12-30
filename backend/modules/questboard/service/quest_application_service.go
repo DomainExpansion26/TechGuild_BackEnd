@@ -962,6 +962,8 @@ func (s *questApplicationService) AcceptApplication(userID, questID, application
 		}
 	}
 
+	closeTemporaryChatsForQuest(quest.ID)
+
 	chatChannelID := chat.ID.String()
 	chatCtx, cancelChat := context.WithTimeout(context.Background(), 10*time.Second)
 	chatChannel, chatErr := chatsvc.NewChannelService(postgres.DB, nil).AutoCreateQuestChannel(
@@ -1039,6 +1041,7 @@ func (s *questApplicationService) RejectApplication(userID, questID, application
 	if err := s.appRepo.Update(app); err != nil {
 		return nil, fmt.Errorf("failed to reject: %w", err)
 	}
+	closeTemporaryChatsForApplication(app.ID)
 	_ = s.questRepo.CreateQuestActivity(&models.QuestActivity{
 		QuestID:     qUUID,
 		ActorID:     userUUID,
@@ -1088,6 +1091,7 @@ func (s *questApplicationService) WithdrawApplication(userID, questID, applicati
 	if err := s.appRepo.Update(app); err != nil {
 		return nil, fmt.Errorf("failed to withdraw: %w", err)
 	}
+	closeTemporaryChatsForApplication(app.ID)
 	quest, _ := s.questRepo.FindByID(qUUID)
 	questTitle := ""
 	if quest != nil {

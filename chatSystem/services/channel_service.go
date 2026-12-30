@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"techguild-chat/dto"
@@ -32,12 +33,17 @@ func dmChannelKey(a, b uuid.UUID) string {
 
 func toChannelDetail(ch *models.ChatChannel) *dto.ChannelDetailResponse {
 	return &dto.ChannelDetailResponse{
-		ID:        ch.ID,
-		Name:      ch.Name,
-		Type:      string(ch.Type),
-		CreatedBy: ch.CreatedBy,
-		CreatedAt: ch.CreatedAt,
-		UpdatedAt: ch.UpdatedAt,
+		ID:            ch.ID,
+		Name:          ch.Name,
+		Type:          string(ch.Type),
+		QuestID:       ch.QuestID,
+		PartyID:       ch.PartyID,
+		ApplicationID: ch.ApplicationID,
+		CreatedBy:     ch.CreatedBy,
+		EndedAt:       ch.EndedAt,
+		EndedBy:       ch.EndedBy,
+		CreatedAt:     ch.CreatedAt,
+		UpdatedAt:     ch.UpdatedAt,
 	}
 }
 
@@ -51,6 +57,9 @@ type ChannelService interface {
 	// Auto-creation helper triggers
 	AutoCreateQuestChannel(ctx context.Context, questID uuid.UUID, clientID uuid.UUID, partyID *uuid.UUID, freelancerID *uuid.UUID, questTitle string) (*models.ChatChannel, error)
 	AutoCreatePartyChannel(ctx context.Context, partyID uuid.UUID, leaderID uuid.UUID, memberIDs []uuid.UUID, partyName string) (*models.ChatChannel, error)
+
+	TemporaryChannelService
+	TemporaryChatCloser
 }
 
 type channelService struct {
@@ -65,7 +74,7 @@ func NewChannelService(db *gorm.DB, centrifugo CentrifugoService) ChannelService
 	}
 }
 
-// ListUserChannels lists all channels the user belongs to, grouped by type (quest, party, dm)
+// ListUserChannels lists all channels the user belongs to, grouped by type (quest, party, temporary, dm)
 func (s *channelService) ListUserChannels(ctx context.Context, userID uuid.UUID) (*dto.ListChannelsResponse, error) {
 	// Find all channel IDs where the user is a member
 	var memberships []models.ChannelMember
@@ -77,9 +86,10 @@ func (s *channelService) ListUserChannels(ctx context.Context, userID uuid.UUID)
 
 	if len(memberships) == 0 {
 		return &dto.ListChannelsResponse{
-			Quest: []dto.ChannelSummaryResponse{},
-			Party: []dto.ChannelSummaryResponse{},
-			DM:    []dto.ChannelSummaryResponse{},
+			Quest:     []dto.ChannelSummaryResponse{},
+			Party:     []dto.ChannelSummaryResponse{},
+			Temporary: []dto.ChannelSummaryResponse{},
+			DM:        []dto.ChannelSummaryResponse{},
 		}, nil
 	}
 
@@ -128,10 +138,14 @@ func (s *channelService) ListUserChannels(ctx context.Context, userID uuid.UUID)
 	var lastMessages []lastMsgResult
 	if err := s.db.WithContext(ctx).
 		Raw(`
-			SELECT DISTINCT ON (channel_id) channel_id, content_text, created_at
-			FROM communication_records
-			WHERE channel_id IN (?) AND deleted = false
-			ORDER BY channel_id, created_at DESC
+			SELECT cr.channel_id, cr.content_text, cr.created_at
+			FROM communication_records cr
+			WHERE cr.channel_id IN (?) AND cr.deleted = false
+			  AND NOT EXISTS (
+				SELECT 1 FROM communication_records newer
+				WHERE newer.channel_id = cr.channel_id AND newer.deleted = false
+				  AND (newer.created_at > cr.created_at OR (newer.created_at = cr.created_at AND newer.id > cr.id))
+			  )
 		`, channelIDs).
 		Scan(&lastMessages).Error; err != nil {
 		return nil, fmt.Errorf("failed to fetch last messages: %w", err)
@@ -142,23 +156,37 @@ func (s *channelService) ListUserChannels(ctx context.Context, userID uuid.UUID)
 		lastMsgMap[lm.ChannelID] = lm
 	}
 
+	var tempChannelIDs []string
+	for _, ch := range channels {
+		if ch.Type == models.ChannelTypeTemporary {
+			tempChannelIDs = append(tempChannelIDs, ch.ID)
+		}
+	}
+	counterparts, err := s.fetchChannelCounterparts(ctx, tempChannelIDs, userID)
+	if err != nil {
+		return nil, err
+	}
+
 	res := &dto.ListChannelsResponse{
-		Quest: make([]dto.ChannelSummaryResponse, 0),
-		Party: make([]dto.ChannelSummaryResponse, 0),
-		DM:    make([]dto.ChannelSummaryResponse, 0),
+		Quest:     make([]dto.ChannelSummaryResponse, 0),
+		Party:     make([]dto.ChannelSummaryResponse, 0),
+		Temporary: make([]dto.ChannelSummaryResponse, 0),
+		DM:        make([]dto.ChannelSummaryResponse, 0),
 	}
 
 	for _, ch := range channels {
 		summary := dto.ChannelSummaryResponse{
-			ID:          ch.ID,
-			Name:        ch.Name,
-			Type:        string(ch.Type),
-			QuestID:     ch.QuestID,
-			PartyID:     ch.PartyID,
-			MemberCount: countMap[ch.ID],
-			IsMuted:     mutedMap[ch.ID],
-			CreatedAt:   ch.CreatedAt,
-			LastActive:  ch.UpdatedAt,
+			ID:            ch.ID,
+			Name:          ch.Name,
+			Type:          string(ch.Type),
+			QuestID:       ch.QuestID,
+			PartyID:       ch.PartyID,
+			ApplicationID: ch.ApplicationID,
+			EndedAt:       ch.EndedAt,
+			MemberCount:   countMap[ch.ID],
+			IsMuted:       mutedMap[ch.ID],
+			CreatedAt:     ch.CreatedAt,
+			LastActive:    ch.UpdatedAt,
 		}
 
 		if lm, ok := lastMsgMap[ch.ID]; ok {
@@ -171,6 +199,14 @@ func (s *channelService) ListUserChannels(ctx context.Context, userID uuid.UUID)
 			res.Quest = append(res.Quest, summary)
 		case models.ChannelTypeParty:
 			res.Party = append(res.Party, summary)
+		case models.ChannelTypeTemporary:
+			if cp := counterparts[ch.ID]; cp != nil {
+				summary.Counterpart = cp
+				id := cp.UserID
+				summary.CounterpartID = &id
+				summary.CounterpartName = strings.TrimSpace(cp.FirstName + " " + cp.LastName)
+			}
+			res.Temporary = append(res.Temporary, summary)
 		case models.ChannelTypeDM:
 			res.DM = append(res.DM, summary)
 		default:
@@ -179,6 +215,42 @@ func (s *channelService) ListUserChannels(ctx context.Context, userID uuid.UUID)
 	}
 
 	return res, nil
+}
+
+func (s *channelService) fetchChannelCounterparts(ctx context.Context, channelIDs []string, excludeUserID uuid.UUID) (map[string]*dto.ChannelCounterpartResponse, error) {
+	result := make(map[string]*dto.ChannelCounterpartResponse, len(channelIDs))
+	if len(channelIDs) == 0 {
+		return result, nil
+	}
+	type counterpartRow struct {
+		ChannelID string
+		UserID    uuid.UUID
+		FirstName string
+		LastName  string
+		Role      string
+	}
+	var rows []counterpartRow
+	if err := s.db.WithContext(ctx).
+		Table("channel_members cm").
+		Select("cm.channel_id, cm.user_id, u.first_name, u.last_name, cm.role").
+		Joins("LEFT JOIN users u ON u.id = cm.user_id").
+		Where("cm.channel_id IN ? AND cm.user_id <> ?", channelIDs, excludeUserID).
+		Order("cm.joined_at ASC").
+		Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("failed to fetch temporary chat counterparts: %w", err)
+	}
+	for _, row := range rows {
+		if _, exists := result[row.ChannelID]; exists {
+			continue
+		}
+		result[row.ChannelID] = &dto.ChannelCounterpartResponse{
+			UserID:    row.UserID,
+			FirstName: row.FirstName,
+			LastName:  row.LastName,
+			Role:      row.Role,
+		}
+	}
+	return result, nil
 }
 
 // CreateDMChannel creates a 1:1 direct message channel (or returns existing one)
@@ -317,11 +389,14 @@ func (s *channelService) GetChannelInfo(ctx context.Context, userID uuid.UUID, c
 		type questInfo struct {
 			BudgetMinor  int64
 			TimelineDays int
+			Title        string
+			Status       string
+			ClientID     uuid.UUID
 		}
 		var q questInfo
 		if err := s.db.WithContext(ctx).
 			Table("quests").
-			Select("budget_minor, timeline_days").
+			Select("budget_minor, timeline_days, title, status, client_id").
 			Where("id = ?", *channel.QuestID).
 			Scan(&q).Error; err != nil {
 			return nil, fmt.Errorf("failed to fetch quest channel info: %w", err)
@@ -340,6 +415,39 @@ func (s *channelService) GetChannelInfo(ctx context.Context, userID uuid.UUID, c
 		}
 		mCount := int(milestoneCount)
 		resp.MilestoneCount = &mCount
+
+		if channel.Type == models.ChannelTypeTemporary {
+			resp.ApplicationID = channel.ApplicationID
+			resp.QuestTitle = q.Title
+			resp.QuestStatus = q.Status
+			resp.EndedAt = channel.EndedAt
+			resp.EndedBy = channel.EndedBy
+			if channel.ApplicationID != nil {
+				var app struct{ Status string }
+				if err := s.db.WithContext(ctx).
+					Table("quest_applications").
+					Select("status").
+					Where("id = ?", *channel.ApplicationID).
+					Scan(&app).Error; err != nil {
+					return nil, fmt.Errorf("failed to fetch temporary chat application: %w", err)
+				}
+				resp.ApplicationStatus = app.Status
+				resp.CanEnd = channel.EndedAt == nil &&
+					q.ClientID == userID &&
+					temporaryApplicationActive(app.Status) &&
+					temporaryQuestActive(q.Status)
+			}
+			counterparts, err := s.fetchChannelCounterparts(ctx, []string{channel.ID}, userID)
+			if err != nil {
+				return nil, err
+			}
+			if cp := counterparts[channel.ID]; cp != nil {
+				resp.Counterpart = cp
+				id := cp.UserID
+				resp.CounterpartID = &id
+				resp.CounterpartName = strings.TrimSpace(cp.FirstName + " " + cp.LastName)
+			}
+		}
 	}
 
 	return resp, nil
