@@ -37,6 +37,10 @@ type QuestService interface {
 	SaveQuest(userID string, questID string) (*questboarddto.SaveQuestResponse, error)
 	ListSavedQuests(userID string, page, limit int) (*questboarddto.ListSavedQuestsResponse, error)
 	GetBoardSummary(userID string) (*questboarddto.QuestBoardSummaryResponse, error)
+	DeleteQuest(userID string, questID string) (*questboarddto.DeleteQuestResponse, error)
+	GetClientSummary(userID string) (*questboarddto.ClientQuestSummaryResponse, error)
+	ListQuestActivity(userID string, req questboarddto.ListQuestActivityInput) (*questboarddto.ListQuestActivityResponse, error)
+	GetQuestActivity(userID string, questID string, req questboarddto.GetQuestActivityInput) (*questboarddto.QuestActivityResponse, error)
 }
 
 type questService struct {
@@ -277,6 +281,13 @@ func (s *questService) PublishQuest(userID string, questID string, req questboar
 		EntityID: quest.ID.String(),
 		Metadata: datatypes.JSON(meta),
 	})
+	_ = s.questRepo.CreateQuestActivity(&models.QuestActivity{
+		QuestID:     quest.ID,
+		ActorID:     clientUUID,
+		ActionType:  models.ActivityQuestPublished,
+		Title:       "Quest published",
+		Description: quest.Title,
+	})
 
 	return &questboarddto.PublishQuestResponse{
 		QuestID:        quest.ID.String(),
@@ -334,12 +345,27 @@ func (s *questService) ListQuests(userID string, req questboarddto.ListQuestsInp
 	//   admin      → all quests, no client scoping (explicit filters still apply)
 	//   client     → own quests only, all statuses
 	//   freelancer → rank-filtered marketplace, open/published by default
+	// mine=true scopes any authenticated caller to quests they own.
 	accountType := ""
 	if user != nil && user.AccountType != nil {
 		accountType = string(*user.AccountType)
 	}
 
 	switch {
+	case req.Mine:
+		if user == nil {
+			return &questboarddto.ListQuestsResponse{
+				Quests:     []questboarddto.QuestListItem{},
+				NextCursor: "",
+				HasMore:    false,
+				Total:      0,
+			}, nil
+		}
+		ownerUUID := user.ID
+		filter.ClientID = &ownerUUID
+		if req.Status != "" {
+			filter.Status = req.Status
+		}
 	case accountType == string(models.AccountTypeAdmin):
 		if req.Status != "" {
 			filter.Status = req.Status
@@ -383,10 +409,11 @@ func (s *questService) ListQuests(userID string, req questboarddto.ListQuestsInp
 		applicantCounts = map[uuid.UUID]int64{}
 	}
 	savedIDs, userSkills := s.viewerState(user, ids)
+	reputations := s.clientReputations(quests)
 
 	items := make([]questboarddto.QuestListItem, len(quests))
 	for i, q := range quests {
-		items[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts)
+		items[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts, reputations)
 	}
 
 	return &questboarddto.ListQuestsResponse{
@@ -495,6 +522,12 @@ func (s *questService) GetQuestDetails(userID string, questID string) (*questboa
 		applicantCounts = map[uuid.UUID]int64{}
 	}
 	savedIDs, userSkills := s.viewerState(user, []uuid.UUID{quest.ID})
+	var questProcess *questboarddto.QuestProcessResponse
+	if requesterUUID != uuid.Nil && !isOwner {
+		if app, _ := s.appRepo.FindByQuestAndFreelancer(quest.ID, requesterUUID); app != nil {
+			questProcess = loadQuestProcess(s.questRepo, quest.ID, app)
+		}
+	}
 
 	milestones := make([]questboarddto.QuestDetailMilestone, len(quest.Milestones))
 	for i, m := range quest.Milestones {
@@ -530,34 +563,60 @@ func (s *questService) GetQuestDetails(userID string, questID string) (*questboa
 		acceptedPartyIDStr = &s
 	}
 
+	var chatChannelID *string
+	if channelID, err := s.questRepo.FindChatChannelIDByQuestID(quest.ID); err == nil && channelID != nil {
+		value := channelID.String()
+		chatChannelID = &value
+	}
+
+	reputations := s.clientReputations([]models.Quest{*quest})
+	rep := reputations[quest.ClientID]
+	var memberSince *time.Time
+	if !rep.MemberSince.IsZero() {
+		value := rep.MemberSince
+		memberSince = &value
+	}
+
 	return &questboarddto.QuestDetailsResponse{
-		ID:              quest.ID.String(),
-		ClientID:        quest.ClientID.String(),
-		ClientName:      clientName,
-		ClientRank:      quest.Client.Rank,
-		Title:           quest.Title,
-		Description:     quest.Description,
-		Category:        quest.Category,
-		Industry:        quest.Industry,
-		Complexity:      string(quest.Complexity),
-		BudgetINR:       utils.PaiseToRupees(quest.BudgetMinor),
-		TimelineDays:    quest.TimelineDays,
-		QuestType:       string(quest.QuestType),
-		RequiredMinRank: quest.RequiredMinRank,
-		ExperienceLevel: quest.ExperienceLevel,
-		SoftSkills:      []string(quest.SoftSkills),
-		Status:          string(quest.Status),
-		PublishedAt:     quest.PublishedAt,
-		IsEscrowFunded:  quest.IsEscrowFunded,
-		AcceptedPartyID: acceptedPartyIDStr,
-		Milestones:      milestones,
-		Skills:          skills,
-		ApplicantsCount: int(applicantCounts[quest.ID]),
-		ViewsCount:      quest.ViewsCount,
-		IsSaved:         savedIDs[quest.ID],
-		MatchPercentage: matchPercentage(skillNamesOf(quest.Skills), userSkills),
-		CreatedAt:       quest.CreatedAt,
-		UpdatedAt:       quest.UpdatedAt,
+		ID:                    quest.ID.String(),
+		ClientID:              quest.ClientID.String(),
+		ClientName:            clientName,
+		ClientRank:            quest.Client.Rank,
+		ClientRating:          rep.Rating,
+		ClientReviewsCount:    rep.ReviewsCount,
+		ClientQuestsPosted:    rep.QuestsPosted,
+		ClientTotalQuests:     rep.QuestsPosted,
+		ClientCompletedQuests: rep.QuestsCompleted,
+		ClientQuestsCompleted: rep.QuestsCompleted,
+		ClientTotalSpentINR:   utils.PaiseToRupees(rep.TotalSpentMinor),
+		ClientTotalSpent:      utils.PaiseToRupees(rep.TotalSpentMinor),
+		ClientVerified:        rep.Verified,
+		ClientMemberSince:     memberSince,
+		Title:                 quest.Title,
+		Description:           quest.Description,
+		Category:              quest.Category,
+		Industry:              quest.Industry,
+		Complexity:            string(quest.Complexity),
+		BudgetINR:             utils.PaiseToRupees(quest.BudgetMinor),
+		TimelineDays:          quest.TimelineDays,
+		QuestType:             string(quest.QuestType),
+		RequiredMinRank:       quest.RequiredMinRank,
+		ExperienceLevel:       quest.ExperienceLevel,
+		SoftSkills:            []string(quest.SoftSkills),
+		Status:                string(quest.Status),
+		PublishedAt:           quest.PublishedAt,
+		IsEscrowFunded:        quest.IsEscrowFunded,
+		AcceptedPartyID:       acceptedPartyIDStr,
+		ChatChannelID:         chatChannelID,
+		Milestones:            milestones,
+		Skills:                skills,
+		ApplicantsCount:       int(applicantCounts[quest.ID]),
+		ViewsCount:            quest.ViewsCount,
+		IsSaved:               savedIDs[quest.ID],
+		MatchPercentage:       matchPercentage(skillNamesOf(quest.Skills), userSkills),
+		QuestProcess:          questProcess,
+		CreatedAt:             quest.CreatedAt,
+		UpdatedAt:             quest.UpdatedAt,
 	}, nil
 }
 
@@ -685,6 +744,13 @@ func (s *questService) RejectQuest(userID string, questID string, req questboard
 		Metadata: datatypes.JSON(meta),
 	})
 	closeTemporaryChatsForQuest(quest.ID)
+	_ = s.questRepo.CreateQuestActivity(&models.QuestActivity{
+		QuestID:     quest.ID,
+		ActorID:     clientUUID,
+		ActionType:  models.ActivityQuestCancelled,
+		Title:       "Quest cancelled",
+		Description: reason,
+	})
 
 	message := "Quest has been cancelled successfully"
 	switch {
@@ -876,6 +942,13 @@ func (s *questService) UpdateQuest(userID string, questID string, req questboard
 	if err := s.questRepo.UpdateDraftQuest(quest, skills, replaceSkills); err != nil {
 		return nil, fmt.Errorf("failed to update quest draft: %w", err)
 	}
+	_ = s.questRepo.CreateQuestActivity(&models.QuestActivity{
+		QuestID:     quest.ID,
+		ActorID:     clientUUID,
+		ActionType:  models.ActivityQuestUpdated,
+		Title:       "Quest draft updated",
+		Description: quest.Title,
+	})
 
 	return &questboarddto.UpdateQuestResponse{
 		QuestID:         quest.ID.String(),
@@ -962,10 +1035,11 @@ func (s *questService) ListSavedQuests(userID string, page, limit int) (*questbo
 	if names, err := s.questRepo.GetUserSkillNames(userUUID); err == nil {
 		userSkills = lowerSkillSet(names)
 	}
+	reputations := s.clientReputations(quests)
 
 	items := make([]questboarddto.QuestListItem, len(quests))
 	for i, q := range quests {
-		items[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts)
+		items[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts, reputations)
 	}
 
 	return &questboarddto.ListSavedQuestsResponse{
@@ -1009,12 +1083,42 @@ func (s *questService) GetBoardSummary(userID string) (*questboarddto.QuestBoard
 	}
 	recentItems := make([]questboarddto.QuestBoardApplicationItem, 0, len(recent))
 	for _, app := range recent {
+		clientName := strings.TrimSpace(app.Quest.Client.FirstName + " " + app.Quest.Client.LastName)
+		highlighted := []string(app.HighlightedSkills)
+		if highlighted == nil {
+			highlighted = []string{}
+		}
+		paymentType := string(app.PaymentType)
+		if paymentType == "" {
+			paymentType = string(models.PaymentTypeMilestoneWise)
+		}
 		recentItems = append(recentItems, questboarddto.QuestBoardApplicationItem{
-			QuestID:    app.QuestID.String(),
-			QuestTitle: app.Quest.Title,
-			BudgetINR:  utils.PaiseToRupees(app.ProposedBudget),
-			Status:     string(app.Status),
-			AppliedAt:  app.CreatedAt,
+			ApplicationID:     app.ID.String(),
+			QuestID:           app.QuestID.String(),
+			QuestTitle:        app.Quest.Title,
+			QuestCategory:     app.Quest.Category,
+			QuestType:         string(app.Quest.QuestType),
+			QuestStatus:       string(app.Quest.Status),
+			ClientName:        clientName,
+			BudgetINR:         utils.PaiseToRupees(app.Quest.BudgetMinor),
+			QuestBudgetINR:    utils.PaiseToRupees(app.Quest.BudgetMinor),
+			ProposedBudgetINR: utils.PaiseToRupees(app.ProposedBudget),
+			EstimatedDuration: app.EstimatedDuration,
+			HighlightedSkills: highlighted,
+			PaymentType:       paymentType,
+			AdvancePercentage: app.AdvancePercentage,
+			Availability:      applicationAvailabilityLabel(app.Availability),
+			Status:            string(app.Status),
+			SubmittedAt:       applicationSubmittedAt(&app),
+			ViewedAt:          app.ViewedAt,
+			ShortlistedAt:     app.ShortlistedAt,
+			AcceptedAt:        app.AcceptedAt,
+			RejectedAt:        app.RejectedAt,
+			WithdrawnAt:       app.WithdrawnAt,
+			RejectReason:      app.RejectReason,
+			NextStep:          applicationNextStep(&app),
+			AppliedAt:         app.CreatedAt,
+			UpdatedAt:         app.UpdatedAt,
 		})
 	}
 
@@ -1037,10 +1141,11 @@ func (s *questService) GetBoardSummary(userID string) (*questboarddto.QuestBoard
 		applicantCounts = map[uuid.UUID]int64{}
 	}
 	savedIDs, userSkills := s.viewerState(user, ids)
+	reputations := s.clientReputations(candidates)
 
 	recommended := make([]questboarddto.QuestListItem, len(candidates))
 	for i, q := range candidates {
-		recommended[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts)
+		recommended[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts, reputations)
 	}
 	sort.SliceStable(recommended, func(i, j int) bool {
 		return recommended[i].MatchPercentage > recommended[j].MatchPercentage
@@ -1052,13 +1157,320 @@ func (s *questService) GetBoardSummary(userID string) (*questboarddto.QuestBoard
 	return &questboarddto.QuestBoardSummaryResponse{
 		KPIs: questboarddto.QuestBoardKPIs{
 			AppliedCount:      int(applied),
-			UnderReviewCount:  int(statusCounts[string(models.ApplicationPending)]),
+			UnderReviewCount:  int(statusCounts[string(models.ApplicationPending)] + statusCounts[string(models.ApplicationUnderReview)]),
 			ShortlistedCount:  int(statusCounts[string(models.ApplicationShortlisted)]),
 			ActiveQuestsCount: len(activeQuests),
 		},
 		RecentApplications: recentItems,
 		RecommendedQuests:  recommended,
 	}, nil
+}
+
+// ============================================================
+// 10. DeleteQuest — draft-only delete (owner only)
+// ============================================================
+func (s *questService) DeleteQuest(userID string, questID string) (*questboarddto.DeleteQuestResponse, error) {
+	clientUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, apperrors.ErrInvalidUserID
+	}
+	qUUID, err := uuid.Parse(questID)
+	if err != nil {
+		return nil, apperrors.ErrInvalidQuestID
+	}
+	quest, err := s.questRepo.FindByID(qUUID)
+	if err != nil || quest == nil {
+		return nil, apperrors.ErrQuestNotFound
+	}
+	if quest.ClientID != clientUUID {
+		return nil, apperrors.ErrQuestNotOwner
+	}
+	if quest.Status != models.QuestStatusDraft {
+		return nil, apperrors.ErrQuestNotEditable
+	}
+	if err := s.questRepo.DeleteQuest(qUUID); err != nil {
+		return nil, fmt.Errorf("failed to delete quest draft: %w", err)
+	}
+	meta, _ := json.Marshal(map[string]interface{}{"title": quest.Title})
+	_ = s.questRepo.CreateAuditLog(&models.AuditLog{
+		UserID:   &clientUUID,
+		Action:   "quest_draft_deleted",
+		Entity:   "quest",
+		EntityID: quest.ID.String(),
+		Metadata: datatypes.JSON(meta),
+	})
+	return &questboarddto.DeleteQuestResponse{
+		QuestID: quest.ID.String(),
+		Message: "Quest draft deleted successfully",
+	}, nil
+}
+
+// ============================================================
+// 11. GetClientSummary — client quest-board KPIs
+// ============================================================
+func (s *questService) GetClientSummary(userID string) (*questboarddto.ClientQuestSummaryResponse, error) {
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, apperrors.ErrInvalidUserID
+	}
+	user, err := s.userRepo.GetUserByID(userID)
+	if err != nil || user == nil {
+		return nil, apperrors.ErrUserNotFound
+	}
+
+	statusCounts, err := s.questRepo.CountQuestsByStatusForClient(userUUID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count quests: %w", err)
+	}
+	appCounts, err := s.appRepo.CountByStatusForClient(userUUID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count applications: %w", err)
+	}
+
+	var totalQuests int
+	for _, count := range statusCounts {
+		totalQuests += int(count)
+	}
+	var totalApps int
+	for _, count := range appCounts {
+		totalApps += int(count)
+	}
+
+	recent, err := s.questRepo.ListRecentQuestsByClient(userUUID, 5)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list recent quests: %w", err)
+	}
+	ids := questIDs(recent)
+	applicantCounts, err := s.questRepo.CountApplicantsByQuestIDs(ids)
+	if err != nil {
+		applicantCounts = map[uuid.UUID]int64{}
+	}
+	savedIDs, userSkills := s.viewerState(user, ids)
+	reputations := s.clientReputations(recent)
+	recentItems := make([]questboarddto.QuestListItem, len(recent))
+	for i, q := range recent {
+		recentItems[i] = s.questListItem(q, userSkills, savedIDs, applicantCounts, reputations)
+	}
+
+	openCount := int(statusCounts[string(models.QuestStatusOpen)] + statusCounts[string(models.QuestStatusPublished)])
+	inProgressCount := int(statusCounts[string(models.QuestStatusInProgress)])
+
+	kpis := questboarddto.ClientQuestSummaryKPIs{
+		TotalQuests:             totalQuests,
+		DraftQuests:             int(statusCounts[string(models.QuestStatusDraft)]),
+		OpenQuests:              openCount,
+		InProgressQuests:        inProgressCount,
+		CompletedQuests:         int(statusCounts[string(models.QuestStatusCompleted)]),
+		CancelledQuests:         int(statusCounts[string(models.QuestStatusCancelled)]),
+		ActiveQuests:            openCount + inProgressCount,
+		TotalApplications:       totalApps,
+		TotalApplicants:         totalApps,
+		PendingApplications:     int(appCounts[string(models.ApplicationPending)]),
+		UnderReviewApplications: int(appCounts[string(models.ApplicationUnderReview)]),
+		ShortlistedApplications: int(appCounts[string(models.ApplicationShortlisted)]),
+		AcceptedApplications:    int(appCounts[string(models.ApplicationAccepted)]),
+		RejectedApplications:    int(appCounts[string(models.ApplicationRejected)]),
+		WithdrawnApplications:   int(appCounts[string(models.ApplicationWithdrawn)]),
+	}
+	return &questboarddto.ClientQuestSummaryResponse{
+		ClientQuestSummaryKPIs: kpis,
+		KPIs:                   kpis,
+		RecentQuests:           recentItems,
+	}, nil
+}
+
+// ============================================================
+// 12. Activity feeds
+// ============================================================
+func (s *questService) ListQuestActivity(userID string, req questboarddto.ListQuestActivityInput) (*questboarddto.ListQuestActivityResponse, error) {
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, apperrors.ErrInvalidUserID
+	}
+	page := req.Page
+	if page < 1 {
+		page = 1
+	}
+	limit := req.Limit
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	var questID *uuid.UUID
+	if strings.TrimSpace(req.QuestID) != "" {
+		parsed, err := uuid.Parse(req.QuestID)
+		if err != nil {
+			return nil, apperrors.ErrInvalidQuestID
+		}
+		questID = &parsed
+	}
+	activities, total, err := s.questRepo.ListActivitiesForUser(userUUID, page, limit, req.Days, questID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list quest activity: %w", err)
+	}
+	items := s.activityItems(activities)
+	return &questboarddto.ListQuestActivityResponse{
+		Activities: items,
+		Total:      int(total),
+		Page:       page,
+		Limit:      limit,
+	}, nil
+}
+
+func (s *questService) GetQuestActivity(userID string, questID string, req questboarddto.GetQuestActivityInput) (*questboarddto.QuestActivityResponse, error) {
+	qUUID, err := uuid.Parse(questID)
+	if err != nil {
+		return nil, apperrors.ErrInvalidQuestID
+	}
+	quest, err := s.questRepo.FindByID(qUUID)
+	if err != nil || quest == nil {
+		return nil, apperrors.ErrQuestNotFound
+	}
+	if err := s.authorizeQuestActivity(userID, quest); err != nil {
+		return nil, err
+	}
+	page := req.Page
+	if page < 1 {
+		page = 1
+	}
+	limit := req.Limit
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	activities, total, err := s.questRepo.ListActivitiesByQuestID(qUUID, page, limit, req.Days)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list quest activity: %w", err)
+	}
+	return &questboarddto.QuestActivityResponse{
+		QuestID:    quest.ID.String(),
+		Total:      int(total),
+		Page:       page,
+		Limit:      limit,
+		Activities: s.activityItems(activities),
+	}, nil
+}
+
+func (s *questService) authorizeQuestActivity(userID string, quest *models.Quest) error {
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return apperrors.ErrInvalidUserID
+	}
+	if quest.ClientID == userUUID {
+		return nil
+	}
+	user, _ := s.userRepo.GetUserByID(userID)
+	if user != nil && user.AccountType != nil && string(*user.AccountType) == string(models.AccountTypeAdmin) {
+		return nil
+	}
+	if quest.AssignedFreelancerID != nil && *quest.AssignedFreelancerID == userUUID {
+		return nil
+	}
+	if quest.AcceptedPartyID != nil {
+		if members, err := s.partyRepo.GetMembers(*quest.AcceptedPartyID); err == nil {
+			for _, m := range members {
+				if m.UserID == userUUID && m.Status == models.MemberActive {
+					return nil
+				}
+			}
+		}
+	}
+	if app, _ := s.appRepo.FindByQuestAndFreelancer(quest.ID, userUUID); app != nil {
+		return nil
+	}
+	return apperrors.ErrQuestNotVisible
+}
+
+func loadQuestProcess(repo questboardrepo.QuestRepository, questID uuid.UUID, app *models.QuestApplication) *questboarddto.QuestProcessResponse {
+	var savedAt *time.Time
+	if saved, err := repo.FindSavedQuest(app.FreelancerID, questID); err == nil && saved != nil {
+		value := saved.CreatedAt
+		if saved.SavedAt != nil {
+			value = *saved.SavedAt
+		}
+		savedAt = &value
+	}
+	activityCount, _ := repo.CountActivitiesByQuestID(questID)
+	return buildQuestProcess(questID, app, savedAt, int(activityCount))
+}
+
+func buildQuestProcess(questID uuid.UUID, app *models.QuestApplication, savedAt *time.Time, activityCount int) *questboarddto.QuestProcessResponse {
+	submittedAt := applicationSubmittedAt(app)
+	viewedAt := app.ViewedAt
+	shortlistedAt := app.ShortlistedAt
+	shortlisted := shortlistedAt != nil || app.Status == models.ApplicationShortlisted
+	applicationID := app.ID.String()
+	applicationStatus := string(app.Status)
+	return &questboarddto.QuestProcessResponse{
+		QuestID:                questID.String(),
+		ApplicationID:          &applicationID,
+		ApplicationStatus:      &applicationStatus,
+		Saved:                  savedAt != nil,
+		SavedAt:                savedAt,
+		ApplicationSubmitted:   true,
+		ApplicationSubmittedAt: &submittedAt,
+		ApplicationViewed:      viewedAt != nil,
+		ApplicationViewedAt:    viewedAt,
+		Shortlisted:            shortlisted,
+		ShortlistedAt:          shortlistedAt,
+		Stages: []questboarddto.QuestProcessStage{
+			{Key: "quest_saved", Label: "Quest saved", Completed: savedAt != nil, CompletedAt: savedAt},
+			{Key: "application_submitted", Label: "Application submitted", Completed: true, CompletedAt: &submittedAt},
+			{Key: "application_viewed_by_client", Label: "Application viewed by client", Completed: viewedAt != nil, CompletedAt: viewedAt},
+			{Key: "shortlisted", Label: "Shortlisted", Completed: shortlisted, CompletedAt: shortlistedAt},
+		},
+		ActivityCount:  activityCount,
+		HasActivityLog: activityCount > 0,
+	}
+}
+
+func (s *questService) activityItems(activities []models.QuestActivity) []questboarddto.QuestActivityItem {
+	items := make([]questboarddto.QuestActivityItem, len(activities))
+	if len(activities) == 0 {
+		return items
+	}
+	questIDs := make([]uuid.UUID, 0, len(activities))
+	for i := range activities {
+		questIDs = append(questIDs, activities[i].QuestID)
+	}
+	titles, _ := s.questRepo.GetQuestTitlesByIDs(questIDs)
+	for i := range activities {
+		a := activities[i]
+		item := questboarddto.QuestActivityItem{
+			ID:          a.ID.String(),
+			QuestID:     a.QuestID.String(),
+			QuestTitle:  titles[a.QuestID],
+			ActionType:  string(a.ActionType),
+			Type:        string(a.ActionType),
+			Title:       a.Title,
+			Description: a.Description,
+			ActorID:     a.ActorID.String(),
+			CreatedAt:   a.CreatedAt,
+		}
+		if a.Actor.FirstName != "" || a.Actor.LastName != "" {
+			item.ActorName = strings.TrimSpace(a.Actor.FirstName + " " + a.Actor.LastName)
+		}
+		if a.MilestoneID != nil {
+			value := a.MilestoneID.String()
+			item.MilestoneID = &value
+		}
+		if a.TaskID != nil {
+			value := a.TaskID.String()
+			item.TaskID = &value
+		}
+		if len(a.Metadata) > 0 {
+			var meta map[string]interface{}
+			if err := json.Unmarshal(a.Metadata, &meta); err == nil {
+				item.Metadata = meta
+			}
+		}
+		items[i] = item
+	}
+	return items
 }
 
 // ============================================================
@@ -1110,36 +1522,65 @@ func (s *questService) viewerState(viewer *models.User, ids []uuid.UUID) (map[uu
 	return saved, skills
 }
 
-func (s *questService) questListItem(q models.Quest, userSkills map[string]bool, saved map[uuid.UUID]bool, applicantCounts map[uuid.UUID]int64) questboarddto.QuestListItem {
+func (s *questService) clientReputations(quests []models.Quest) map[uuid.UUID]questboardrepo.ClientReputation {
+	clientIDs := make([]uuid.UUID, 0, len(quests))
+	for i := range quests {
+		clientIDs = append(clientIDs, quests[i].ClientID)
+	}
+	reps, err := s.questRepo.GetClientReputations(clientIDs)
+	if err != nil {
+		return map[uuid.UUID]questboardrepo.ClientReputation{}
+	}
+	return reps
+}
+
+func (s *questService) questListItem(q models.Quest, userSkills map[string]bool, saved map[uuid.UUID]bool, applicantCounts map[uuid.UUID]int64, reputations map[uuid.UUID]questboardrepo.ClientReputation) questboarddto.QuestListItem {
 	skillNames := skillNamesOf(q.Skills)
 
 	clientName := "Anonymous Client"
 	if q.Client.FirstName != "" {
 		clientName = strings.TrimSpace(q.Client.FirstName + " " + q.Client.LastName)
 	}
+	rep := reputations[q.ClientID]
+	var memberSince *time.Time
+	if !rep.MemberSince.IsZero() {
+		value := rep.MemberSince
+		memberSince = &value
+	}
 
 	return questboarddto.QuestListItem{
-		ID:              q.ID.String(),
-		Title:           q.Title,
-		Description:     q.Description,
-		Category:        q.Category,
-		Complexity:      string(q.Complexity),
-		BudgetINR:       utils.PaiseToRupees(q.BudgetMinor),
-		TimelineDays:    q.TimelineDays,
-		RequiredMinRank: q.RequiredMinRank,
-		Status:          string(q.Status),
-		ClientID:        q.ClientID.String(),
-		ClientName:      clientName,
-		Skills:          skillNames,
-		MilestoneCount:  len(q.Milestones),
-		PublishedAt:     q.PublishedAt,
-		CreatedAt:       q.CreatedAt,
-		QuestType:       string(q.QuestType),
-		ClientRank:      q.Client.Rank,
-		ApplicantsCount: int(applicantCounts[q.ID]),
-		ViewsCount:      q.ViewsCount,
-		IsSaved:         saved[q.ID],
-		MatchPercentage: matchPercentage(skillNames, userSkills),
+		ID:                    q.ID.String(),
+		Title:                 q.Title,
+		Description:           q.Description,
+		Category:              q.Category,
+		Complexity:            string(q.Complexity),
+		BudgetINR:             utils.PaiseToRupees(q.BudgetMinor),
+		TimelineDays:          q.TimelineDays,
+		RequiredMinRank:       q.RequiredMinRank,
+		Status:                string(q.Status),
+		ClientID:              q.ClientID.String(),
+		ClientName:            clientName,
+		ClientRank:            q.Client.Rank,
+		ClientRating:          rep.Rating,
+		ClientReviewsCount:    rep.ReviewsCount,
+		ClientQuestsPosted:    rep.QuestsPosted,
+		ClientTotalQuests:     rep.QuestsPosted,
+		ClientCompletedQuests: rep.QuestsCompleted,
+		ClientQuestsCompleted: rep.QuestsCompleted,
+		ClientTotalSpentINR:   utils.PaiseToRupees(rep.TotalSpentMinor),
+		ClientTotalSpent:      utils.PaiseToRupees(rep.TotalSpentMinor),
+		ClientVerified:        rep.Verified,
+		ClientMemberSince:     memberSince,
+		Skills:                skillNames,
+		MilestoneCount:        len(q.Milestones),
+		PublishedAt:           q.PublishedAt,
+		CreatedAt:             q.CreatedAt,
+		UpdatedAt:             q.UpdatedAt,
+		QuestType:             string(q.QuestType),
+		ApplicantsCount:       int(applicantCounts[q.ID]),
+		ViewsCount:            q.ViewsCount,
+		IsSaved:               saved[q.ID],
+		MatchPercentage:       matchPercentage(skillNames, userSkills),
 	}
 }
 

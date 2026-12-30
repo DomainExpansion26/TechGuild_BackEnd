@@ -1,0 +1,144 @@
+
+name: Deploy TechGuild Preprod Backend
+
+on:
+  push:
+    branches:
+      - preprod
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: techguild-preprod-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and Deploy Preprod
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Preprod Code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Build Go Backend
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          go mod download
+          mkdir -p "$RUNNER_TEMP/deploy"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath \
+            -o "$RUNNER_TEMP/deploy/techguild-server" \
+            ./cmd/server
+
+          ls -lh "$RUNNER_TEMP/deploy/techguild-server"
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          test -n "$EC2_SSH_KEY"
+          test -n "$EC2_KNOWN_HOSTS"
+
+          printf '%s\n' "$EC2_SSH_KEY" > "$RUNNER_TEMP/ec2_key"
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+
+          chmod 600 "$RUNNER_TEMP/ec2_key"
+          chmod 600 "$RUNNER_TEMP/known_hosts"
+
+      - name: Deploy to Preprod EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          set -euo pipefail
+
+          SSH_KEY="$RUNNER_TEMP/ec2_key"
+          KNOWN_HOSTS="$RUNNER_TEMP/known_hosts"
+          BINARY="$RUNNER_TEMP/deploy/techguild-server"
+
+          SSH_OPTS=(
+            -i "$SSH_KEY"
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$KNOWN_HOSTS"
+          )
+
+          test -n "$EC2_HOST"
+          test -n "$EC2_USER"
+
+          scp "${SSH_OPTS[@]}" \
+            "$BINARY" \
+            "$EC2_USER@$EC2_HOST:/tmp/techguild-server-$GITHUB_SHA"
+
+          ssh "${SSH_OPTS[@]}" "$EC2_USER@$EC2_HOST" \
+            "bash -s -- '$GITHUB_SHA'" <<'REMOTE'
+
+          set -Eeuo pipefail
+
+          SHA="$1"
+
+          APP_DIR="/opt/techguild/backend/backend"
+          BIN="$APP_DIR/bin/techguild-server"
+          NEW_BIN="$BIN.new-$SHA"
+          BACKUP="$BIN.bak-$SHA"
+          REMOTE_TMP="/tmp/techguild-server-$SHA"
+
+          echo "Starting preprod deployment: $SHA"
+
+          test -s "$REMOTE_TMP"
+          test -x "$BIN"
+
+          # Preserve the previous working binary
+          cp -a "$BIN" "$BACKUP"
+
+          # Install new binary without touching .env
+          install -m 0755 "$REMOTE_TMP" "$NEW_BIN"
+
+          # Atomic replacement
+          mv -f "$NEW_BIN" "$BIN"
+
+          # Restart only preprod service
+          if ! sudo -n systemctl restart techguild.service; then
+            echo "Restart failed. Rolling back..."
+
+            cp -a "$BACKUP" "$BIN"
+            sudo -n systemctl restart techguild.service
+
+            exit 1
+          fi
+
+          sleep 3
+
+          # Verify service
+          if ! sudo -n systemctl is-active --quiet techguild.service; then
+            echo "Service verification failed. Rolling back..."
+
+            cp -a "$BACKUP" "$BIN"
+            sudo -n systemctl restart techguild.service
+
+            exit 1
+          fi
+
+          rm -f "$REMOTE_TMP"
+
+          echo "Preprod deployment successful!"
+          echo "Deployed commit: $SHA"
+
+          sudo -n systemctl status techguild.service --no-pager
+
+          REMOTE

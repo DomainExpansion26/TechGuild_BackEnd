@@ -58,7 +58,7 @@ func ListApplicationsHandler(ctx context.Context, input *questboarddto.ListAppli
 		limit = 100
 	}
 
-	res, err := questboardsvc.NewQuestApplicationService().ListApplications(userID, input.ID, input.Status, page, limit)
+	res, err := questboardsvc.NewQuestApplicationService().ListApplications(userID, input.ID, input.Status, input.Search, page, limit)
 	if err != nil {
 		if errors.Is(err, apperrors.ErrQuestNotFound) {
 			return nil, huma.Error404NotFound(err.Error())
@@ -67,6 +67,64 @@ func ListApplicationsHandler(ctx context.Context, input *questboarddto.ListAppli
 	}
 
 	return &questboarddto.ListApplicationsOutput{Body: *res}, nil
+}
+
+func GetApplicationHandler(ctx context.Context, input *questboarddto.GetApplicationInput) (*questboarddto.GetApplicationOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("not authenticated")
+	}
+	res, err := questboardsvc.NewQuestApplicationService().GetApplication(userID, input.ID, input.ApplicationID)
+	if err != nil {
+		switch {
+		case errors.Is(err, apperrors.ErrQuestNotFound), errors.Is(err, apperrors.ErrApplicationNotFound):
+			return nil, huma.Error404NotFound(err.Error())
+		case errors.Is(err, apperrors.ErrNotApplicationOwner):
+			return nil, huma.Error403Forbidden(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.GetApplicationOutput{Body: *res}, nil
+}
+
+func ReviseApplicationHandler(ctx context.Context, input *questboarddto.ReviseApplicationInput) (*questboarddto.ReviseApplicationOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("not authenticated")
+	}
+	res, err := questboardsvc.NewQuestApplicationService().ReviseApplication(userID, input.ID, input.ApplicationID, input.Body)
+	if err != nil {
+		switch {
+		case errors.Is(err, apperrors.ErrQuestNotFound), errors.Is(err, apperrors.ErrApplicationNotFound):
+			return nil, huma.Error404NotFound(err.Error())
+		case errors.Is(err, apperrors.ErrNotApplicationOwner):
+			return nil, huma.Error403Forbidden(err.Error())
+		case errors.Is(err, apperrors.ErrApplicationNotEditable):
+			return nil, huma.Error409Conflict(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.ReviseApplicationOutput{Body: *res}, nil
+}
+
+func ShortlistApplicationHandler(ctx context.Context, input *questboarddto.ShortlistApplicationInput) (*questboarddto.ShortlistApplicationOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("not authenticated")
+	}
+	res, err := questboardsvc.NewQuestApplicationService().ShortlistApplication(userID, input.ID, input.ApplicationID)
+	if err != nil {
+		switch {
+		case errors.Is(err, apperrors.ErrQuestNotFound), errors.Is(err, apperrors.ErrApplicationNotFound):
+			return nil, huma.Error404NotFound(err.Error())
+		case errors.Is(err, apperrors.ErrOnlyClientCanReview):
+			return nil, huma.Error403Forbidden(err.Error())
+		case errors.Is(err, apperrors.ErrApplicationNotShortlistable):
+			return nil, huma.Error409Conflict(err.Error())
+		}
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+	return &questboarddto.ShortlistApplicationOutput{Body: *res}, nil
 }
 
 func AcceptApplicationHandler(ctx context.Context, input *questboarddto.AcceptApplicationInput) (*questboarddto.AcceptApplicationOutput, error) {

@@ -114,6 +114,30 @@ func RegisterQuestRoutes(api huma.API, c *questboardctl.QuestController) {
 		Middlewares: generalAuthMw,
 	}, c.BoardSummaryHandler)
 
+	// 4c. Client quest board summary — static path, registered before /v1/quests/{id}.
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "get-client-quest-summary",
+		Method:      "GET",
+		Path:        "/v1/quests/client/summary",
+		Tags:        []string{"Client / Quest Board"},
+		Summary:     "[Client] Client quest board summary",
+		Description: "Returns the caller's quest and application KPIs plus recently updated quests.",
+		Middlewares: clientAuthMw,
+	}, c.ClientSummaryHandler)
+
+	// 4d. Cross-quest activity feed — static path, registered before /v1/quests/{id}.
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "list-quest-activity",
+		Method:      "GET",
+		Path:        "/v1/quests/activity",
+		Tags:        []string{"Common / Quest Discovery"},
+		Summary:     "[Common] List cross-quest activity",
+		Description: "Paginated chronological activity across quests the caller owns, is assigned to, or has applied to.",
+		Middlewares: generalAuthMw,
+	}, c.ListQuestActivityHandler)
+
 	// 4.Get Quest Details
 	huma.Register(api, huma.Operation{
 		Security:    []map[string][]string{{"BearerAuth": {}}},
@@ -122,9 +146,21 @@ func RegisterQuestRoutes(api huma.API, c *questboardctl.QuestController) {
 		Path:        "/v1/quests/{id}",
 		Tags:        []string{"Common / Quest Discovery"},
 		Summary:     "[Common] Get quest details",
-		Description: "Returns full quest details including milestones and required skills, if visible to the requester according to tier hierarchy and ownership.",
+		Description: "Returns full quest details including milestones and required skills, if visible to the requester according to tier hierarchy and ownership. For an applicant, quest_process returns Quest saved, Application submitted, Application viewed by client, and Shortlisted stages with timestamps and activity-log availability.",
 		Middlewares: generalAuthMw,
 	}, questboardctl.GetQuestDetailsHandler)
+
+	// 4e. Quest activity timeline
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "get-quest-activity",
+		Method:      "GET",
+		Path:        "/v1/quests/{id}/activity",
+		Tags:        []string{"Common / Quest Discovery"},
+		Summary:     "[Common] Get quest activity timeline",
+		Description: "Chronological activity events for one quest, visible to the owner, assigned talent, active party members, applicants, and admins.",
+		Middlewares: generalAuthMw,
+	}, c.GetQuestActivityHandler)
 
 	// 5.Reject / Cancel Quest (Client Only)
 	huma.Register(api, huma.Operation{
@@ -185,6 +221,18 @@ func RegisterQuestRoutes(api huma.API, c *questboardctl.QuestController) {
 		Description: "Toggles the caller's bookmark for this quest and returns the resulting state. This operation takes no request body; it is identified by the quest path parameter only.",
 		Middlewares: generalAuthMw,
 	}, c.SaveQuestHandler)
+
+	// 8. Delete Draft Quest (Client Only)
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "delete-quest",
+		Method:      "DELETE",
+		Path:        "/v1/quests/{id}",
+		Tags:        []string{"Client / Quest Board"},
+		Summary:     "[Client] Delete a draft quest",
+		Description: "Deletes a quest the caller owns. Only drafts can be deleted (409 otherwise).",
+		Middlewares: clientAuthMw,
+	}, c.DeleteQuestHandler)
 }
 
 func strPtr(s string) *string { return &s }
