@@ -57,6 +57,7 @@ func APIConfig() huma.Config {
 					"Client / Task Management",
 					"Client / Profile & Verification",
 					"Client / Billing & Payments",
+					"Client / Help & Support",
 				},
 			},
 			{
@@ -86,7 +87,10 @@ func APIConfig() huma.Config {
 			},
 			{
 				"name": "Admin",
-				"tags": []string{"Admin / Verification"},
+				"tags": []string{
+					"Admin / Verification",
+					"Admin / Help & Support",
+				},
 			},
 			{
 				"name": "Communication",

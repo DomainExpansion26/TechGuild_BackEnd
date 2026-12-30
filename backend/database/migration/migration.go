@@ -106,6 +106,11 @@ func Migrate() {
 		&models.GuildhallComment{},
 		&models.GuildhallReaction{},
 		&models.GuildhallVote{},
+
+		// Help & Support
+		&models.HelpTicket{},
+		&models.HelpTicketAttachment{},
+		&models.HelpFeedback{},
 	)
 
 	if err != nil {

@@ -63,6 +63,14 @@ var (
 	ErrGuildhallPostNotFound       = errors.New("Guildhall post not found")
 	ErrGuildhallPostNotOwned       = errors.New("only the post author can modify or delete it")
 	ErrGuildhallUserNotFound       = errors.New("user not found")
+	ErrHelpFileTooLarge            = errors.New("each file must be greater than 0 bytes and at most 2MB")
+	ErrHelpInvalidFileType         = errors.New("only PNG, JPG, JPEG, PDF, and DOCX files are allowed")
+	ErrHelpInvalidInput            = errors.New("invalid help and support input")
+	ErrHelpInvalidStars            = errors.New("stars must be between 0 and 5 in increments of 0.5")
+	ErrHelpInvalidStatus           = errors.New("status must be one of: Resolved, Pending, Closed")
+	ErrHelpInvalidTicketID         = errors.New("invalid help ticket serial number")
+	ErrHelpTicketNotFound          = errors.New("help ticket not found")
+	ErrHelpTooManyFiles            = errors.New("a maximum of 5 files can be attached")
 	ErrIndividualAccountRequired   = errors.New("individual account required")
 	ErrInternal                    = errors.New("internal server error")
 	ErrInvalidAccountType          = errors.New("invalid account type")
@@ -118,6 +126,7 @@ var (
 	ErrProfileAlreadyExists          = errors.New("profile already exists, use update instead")
 	ErrProfileNotFound               = errors.New("profile not found, create it first")
 	ErrProfilePrivate                = errors.New("this profile is private")
+	ErrSlugTaken                     = errors.New("slug is already taken")
 	ErrProposedBudgetExceedsQuest    = errors.New("proposed budget exceeds the quest budget")
 	// ErrProviderPayoutNotFound — the provider has no payout for the reference id
 	// we sent. A reconciliation answer, not a transport failure: it is the only

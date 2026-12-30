@@ -12,6 +12,8 @@ import (
 	authctl "techguild-backend/modules/auth/controller"
 	authrt "techguild-backend/modules/auth/routes"
 	guildhallrt "techguild-backend/modules/guildhall/routes"
+	helpctl "techguild-backend/modules/helpandsupport/controller"
+	helpandsupportrt "techguild-backend/modules/helpandsupport/routes"
 	kycctl "techguild-backend/modules/kyc/controller"
 	kycjobs "techguild-backend/modules/kyc/jobs"
 	kycrepo "techguild-backend/modules/kyc/repository"
@@ -243,6 +245,7 @@ func main() {
 	locationController := profilectl.NewLocationController(cfg)
 	settingsController := profilectl.NewSettingsController(cfg)
 	oauthController := authctl.NewOAuthController(cfg)
+	helpSupportController := helpctl.NewHelpSupportController()
 	verificationController := kycctl.NewVerificationController(verificationService)
 	verificationController.SetIPResolver(ipResolver)
 
@@ -264,6 +267,7 @@ func main() {
 	questboardrt.RegisterQuestRoutes(api, questController)
 	taskmanagementrt.RegisterTaskManagementRoutes(api)
 	guildhallrt.RegisterGuildhallRoutes(api)
+	helpandsupportrt.RegisterHelpSupportRoutes(api, helpSupportController)
 
 	questboardrt.RegisterQuestMilestoneRoutes(api, questMilestoneController)
 	taskmanagementrt.RegisterMilestoneAttachmentRoutes(api)

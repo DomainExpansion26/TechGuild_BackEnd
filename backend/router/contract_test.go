@@ -6,6 +6,7 @@ import (
 	apidoc "techguild-backend/apidoc"
 	authrt "techguild-backend/modules/auth/routes"
 	guildhallrt "techguild-backend/modules/guildhall/routes"
+	helpandsupportrt "techguild-backend/modules/helpandsupport/routes"
 	kycrt "techguild-backend/modules/kyc/routes"
 	partyrt "techguild-backend/modules/party/routes"
 	paymentsrt "techguild-backend/modules/payments/routes"
@@ -39,6 +40,7 @@ func registerAllRoutes(api huma.API) {
 	questboardrt.RegisterQuestRoutes(api, nil)
 	taskmanagementrt.RegisterTaskManagementRoutes(api)
 	guildhallrt.RegisterGuildhallRoutes(api)
+	helpandsupportrt.RegisterHelpSupportRoutes(api, nil)
 	questboardrt.RegisterQuestMilestoneRoutes(api, nil)
 	taskmanagementrt.RegisterMilestoneAttachmentRoutes(api)
 	taskmanagementrt.RegisterPartyTaskManagementRoutes(api)
