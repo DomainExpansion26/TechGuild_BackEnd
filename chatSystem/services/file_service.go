@@ -73,7 +73,7 @@ func (s *fileService) UploadFileContent(ctx context.Context, userID uuid.UUID, c
 	}
 
 	// 1. Scoped to channel members only
-	channel, _, err := requireChannelAccess(ctx, s.db, channelID, userID)
+	channel, _, err := requireWritableChannel(ctx, s.db, channelID, userID)
 	if err != nil {
 		return nil, err
 	}

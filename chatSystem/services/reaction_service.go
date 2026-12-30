@@ -48,7 +48,7 @@ func (s *reactionService) AddReaction(ctx context.Context, userID uuid.UUID, cha
 	}
 
 	// 1. Scoped to channel members only
-	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+	if _, _, err := requireWritableChannel(ctx, s.db, channelID, userID); err != nil {
 		return nil, err
 	}
 
@@ -118,7 +118,7 @@ func (s *reactionService) AddReaction(ctx context.Context, userID uuid.UUID, cha
 // RemoveReaction removes reaction if requester is the reaction owner
 func (s *reactionService) RemoveReaction(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID, reactionID uuid.UUID) (*dto.RemoveReactionResponse, error) {
 	// Scoped to channel members only
-	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+	if _, _, err := requireWritableChannel(ctx, s.db, channelID, userID); err != nil {
 		return nil, err
 	}
 

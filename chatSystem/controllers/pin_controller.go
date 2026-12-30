@@ -44,6 +44,9 @@ func (c *PinController) PinMessageHandler(ctx context.Context, input *dto.PinMes
 		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		return nil, internalServerError(err)
 	}
 
@@ -69,6 +72,9 @@ func (c *PinController) UnpinMessageHandler(ctx context.Context, input *dto.Unpi
 		}
 		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
+		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
 		}
 		return nil, internalServerError(err)
 	}

@@ -87,7 +87,7 @@ func (s *messageService) SendMessage(ctx context.Context, userID uuid.UUID, chan
 	}
 
 	// 1. Validate channel exists and user is member of channel
-	channel, _, err := requireChannelAccess(ctx, s.db, channelID, userID)
+	channel, _, err := requireWritableChannel(ctx, s.db, channelID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +282,7 @@ func (s *messageService) EditMessage(ctx context.Context, userID uuid.UUID, chan
 		return nil, err
 	}
 
-	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+	if _, _, err := requireWritableChannel(ctx, s.db, channelID, userID); err != nil {
 		return nil, err
 	}
 
@@ -359,7 +359,7 @@ func (s *messageService) EditMessage(ctx context.Context, userID uuid.UUID, chan
 
 // DeleteMessage performs soft delete with tombstone (for audit continuity)
 func (s *messageService) DeleteMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID) (*dto.DeleteMessageResponse, error) {
-	_, member, err := requireChannelAccess(ctx, s.db, channelID, userID)
+	_, member, err := requireWritableChannel(ctx, s.db, channelID, userID)
 	if err != nil {
 		return nil, err
 	}

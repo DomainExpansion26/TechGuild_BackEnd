@@ -1,6 +1,6 @@
 # TechGuild Chat System (Week 6)
 
-Real-time chat and communication module for TechGuild. It is a Go library embedded in the main backend (`backend/cmd/server/main.go`), not a separate process; the backend registers all 18 `/v1/communication/*` endpoints and runs the chat migrations and maintenance job at startup.
+Real-time chat and communication module for TechGuild. It is a Go library embedded in the main backend (`backend/cmd/server/main.go`), not a separate process; the backend registers all 20 `/v1/communication/*` endpoints and runs the chat migrations and maintenance job at startup.
 
 ---
 
@@ -25,6 +25,7 @@ chatSystem/
 │   └── config.go                   # Environment config, secret validation, limits, CLAMAV_ADDR
 ├── controllers/
 │   ├── channel_controller.go       # Channel management endpoints
+│   ├── temporary_channel_controller.go # Temporary pre-hire chat endpoints
 │   ├── message_controller.go       # Message endpoints
 │   ├── file_controller.go          # Multipart file upload endpoint
 │   ├── reaction_controller.go      # Reaction endpoints
@@ -42,11 +43,12 @@ chatSystem/
 │   ├── communication.go            # GORM models and constraints
 │   └── migrate.go                  # Auto-migration, indexes, GIN full-text index
 ├── routes/
-│   └── routes.go                   # Huma registration for all 18 endpoints
+│   └── routes.go                   # Huma registration for all 20 endpoints
 ├── services/
 │   ├── centrifugo_service.go       # Centrifugo HTTP client, token issuance, proxy checks
-│   ├── channel_service.go          # Channels, DM dedup, quest/party auto-creation
-│   ├── channel_access.go           # Shared channel access/event helpers
+│   ├── channel_service.go          # Channels, DM dedup, quest/party auto-creation, temporary list/info
+│   ├── temporary_channel_service.go # Temporary pre-hire chat lifecycle and auto-close
+│   ├── channel_access.go           # Shared channel access, writable guard, event helpers
 │   ├── message_service.go          # Messages, edit window, tombstones, pagination
 │   ├── file_service.go             # Validation, virus scanning, storage, file messages
 │   ├── r2_storage.go               # Cloudflare R2 SigV4 uploads
@@ -67,7 +69,7 @@ chatSystem/
 
 ---
 
-## API Endpoints (18)
+## API Endpoints (20)
 
 ### Channel Management
 | Method | Endpoint | Description |
@@ -77,6 +79,8 @@ chatSystem/
 | `GET` | `/v1/communication/channels/{id}` | Channel info and metadata |
 | `GET` | `/v1/communication/channels/{id}/members` | List channel members with roles |
 | `PATCH` | `/v1/communication/channels/{id}/mute` | Mute or unmute channel notifications |
+| `POST` | `/v1/communication/temporary-chats` | Start or get client-owned pre-hire temporary chat for an application |
+| `POST` | `/v1/communication/channels/{id}/end` | End temporary chat (client only; history becomes read-only) |
 
 ### Messages
 | Method | Endpoint | Description |
@@ -122,7 +126,13 @@ chatSystem/
 1. **`communication_records`**: messages, file shares, and tombstones. Indexed by `(channel_id, created_at DESC)`, pinned-message partial index, and GIN full-text index `idx_comm_content_text_fts`.
 2. **`message_reactions`**: unique `(message_id, user_id, emoji)`.
 3. **`channel_members`**: unique `(channel_id, user_id)`.
-4. **`chat_channels`**: quest/party/DM channel metadata with unique partial index on `dm_key`.
+4. **`chat_channels`**: quest/party/temporary/DM channel metadata with unique partial index on `dm_key` and unique index on `application_id` for temporary chats.
+
+### Temporary Pre-Hire Chat
+- One `temporary` channel per quest application (`temp-<application_id>`), separate from the post-hire `quest-<quest_id>` channel.
+- Match rules: client-only start/end, application `pending`/`shortlisted`, quest `open`/`published`; members are the client and individual applicant (party application: applying party leader only).
+- Ending makes the chat read-only (all mutations return `409`); history stays readable. Hire, reject, withdraw, and quest cancel auto-close affected temporary chats.
+- `GET /v1/communication/channels` returns temporary chats in `temporary`, separate from `dm`, and includes counterpart/application context.
 
 ---
 

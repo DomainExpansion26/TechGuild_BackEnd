@@ -18,12 +18,13 @@ type RateLimitConfig struct {
 	SearchPerMin   int
 }
 
-// RegisterCommunicationRoutes registers all 18 ChatSystem endpoints with the Huma API
+// RegisterCommunicationRoutes registers all 20 ChatSystem endpoints with the Huma API
 func RegisterCommunicationRoutes(
 	api huma.API,
 	redisClient *redis.Client,
 	centrifugoProxySecret string,
 	channelCtrl *controllers.ChannelController,
+	temporaryChannelCtrl *controllers.TemporaryChannelController,
 	messageCtrl *controllers.MessageController,
 	fileCtrl *controllers.FileController,
 	reactionCtrl *controllers.ReactionController,
@@ -147,6 +148,39 @@ func RegisterCommunicationRoutes(
 			},
 		},
 	}, channelCtrl.MuteChannelHandler)
+
+	// 5a. POST /v1/communication/temporary-chats — Start/get client-owned pre-hire temporary chat
+	huma.Register(api, huma.Operation{
+		Security:    sec,
+		OperationID: "start-temporary-chat",
+		Method:      "POST",
+		Path:        "/v1/communication/temporary-chats",
+		Tags:        tags,
+		Summary:     "Start or get temporary pre-hire chat",
+		Description: "Client-only, idempotent. Creates a temporary 1:1 chat for a pending or shortlisted application on an open/published quest. Members are the client and applicant (party application: applying party leader only).",
+		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Required:    true,
+			Description: "Quest application to discuss before hiring.",
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: dto.StartTemporaryChatRequest{ApplicationID: "123e4567-e89b-12d3-a456-426614174000"},
+				},
+			},
+		},
+	}, temporaryChannelCtrl.StartTemporaryChatHandler)
+
+	// 5b. POST /v1/communication/channels/{id}/end — End temporary chat (client only, read-only afterwards)
+	huma.Register(api, huma.Operation{
+		Security:    sec,
+		OperationID: "end-temporary-chat",
+		Method:      "POST",
+		Path:        "/v1/communication/channels/{id}/end",
+		Tags:        tags,
+		Summary:     "End temporary pre-hire chat",
+		Description: "Client-only, idempotent. Marks a temporary chat read-only and broadcasts `channel.ended`. Freelancers and other users receive `403`.",
+		Middlewares: authMw,
+	}, temporaryChannelCtrl.EndTemporaryChatHandler)
 
 	// 6. GET /v1/communication/channels/{id}/messages — Get message history (paginated, cursor-based)
 	huma.Register(api, huma.Operation{

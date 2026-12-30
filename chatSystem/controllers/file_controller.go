@@ -60,6 +60,9 @@ func (c *FileController) UploadFileHandler(ctx context.Context, input *dto.Uploa
 		if err == services.ErrChannelNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		if errors.Is(err, utils.ErrFileTypeNotAllowed) || errors.Is(err, utils.ErrFileSizeExceeded) || errors.Is(err, utils.ErrEmptyFile) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}

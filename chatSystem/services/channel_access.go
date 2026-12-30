@@ -12,6 +12,8 @@ import (
 	"gorm.io/gorm"
 )
 
+var ErrChannelClosed = errors.New("channel is closed and read-only")
+
 // requireChannelAccess returns ErrChannelNotFound for missing channels and ErrNotChannelMember for non-members.
 func requireChannelAccess(ctx context.Context, db *gorm.DB, channelID string, userID uuid.UUID) (*models.ChatChannel, *models.ChannelMember, error) {
 	var channel models.ChatChannel
@@ -33,6 +35,42 @@ func requireChannelAccess(ctx context.Context, db *gorm.DB, channelID string, us
 	}
 
 	return &channel, &member, nil
+}
+
+// requireWritableChannel rejects ended channels and temporary chats whose application/quest is no longer eligible.
+func requireWritableChannel(ctx context.Context, db *gorm.DB, channelID string, userID uuid.UUID) (*models.ChatChannel, *models.ChannelMember, error) {
+	channel, member, err := requireChannelAccess(ctx, db, channelID, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if channel.EndedAt != nil {
+		return nil, nil, ErrChannelClosed
+	}
+	if channel.Type == models.ChannelTypeTemporary {
+		if channel.ApplicationID == nil || channel.QuestID == nil {
+			return nil, nil, ErrChannelClosed
+		}
+		var state struct {
+			ApplicationStatus string
+			QuestStatus       string
+		}
+		err := db.WithContext(ctx).
+			Table("quest_applications qa").
+			Select("qa.status AS application_status, q.status AS quest_status").
+			Joins("JOIN quests q ON q.id = qa.quest_id").
+			Where("qa.id = ?", *channel.ApplicationID).
+			Take(&state).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, nil, ErrChannelClosed
+			}
+			return nil, nil, fmt.Errorf("failed to verify temporary chat eligibility: %w", err)
+		}
+		if !temporaryApplicationActive(state.ApplicationStatus) || !temporaryQuestActive(state.QuestStatus) {
+			return nil, nil, ErrChannelClosed
+		}
+	}
+	return channel, member, nil
 }
 
 func ensureChannelExists(ctx context.Context, db *gorm.DB, channelID string) error {

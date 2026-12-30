@@ -39,7 +39,7 @@ func NewPinService(db *gorm.DB, centrifugo CentrifugoService) PinService {
 // PinMessage sets is_pinned = true on communication_records
 func (s *pinService) PinMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID) (*dto.PinMessageResponse, error) {
 	// Scoped to channel members only
-	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+	if _, _, err := requireWritableChannel(ctx, s.db, channelID, userID); err != nil {
 		return nil, err
 	}
 
@@ -83,7 +83,7 @@ func (s *pinService) PinMessage(ctx context.Context, userID uuid.UUID, channelID
 // UnpinMessage sets is_pinned = false on communication_records
 func (s *pinService) UnpinMessage(ctx context.Context, userID uuid.UUID, channelID string, msgID uuid.UUID) (*dto.PinMessageResponse, error) {
 	// Scoped to channel members only
-	if _, _, err := requireChannelAccess(ctx, s.db, channelID, userID); err != nil {
+	if _, _, err := requireWritableChannel(ctx, s.db, channelID, userID); err != nil {
 		return nil, err
 	}
 
