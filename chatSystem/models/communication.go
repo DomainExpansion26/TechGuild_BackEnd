@@ -12,9 +12,10 @@ import (
 type ChannelType string
 
 const (
-	ChannelTypeDM    ChannelType = "dm"
-	ChannelTypeQuest ChannelType = "quest"
-	ChannelTypeParty ChannelType = "party"
+	ChannelTypeDM        ChannelType = "dm"
+	ChannelTypeQuest     ChannelType = "quest"
+	ChannelTypeParty     ChannelType = "party"
+	ChannelTypeTemporary ChannelType = "temporary"
 )
 
 // MessageType represents the type of communication message
@@ -38,14 +39,18 @@ const (
 
 // ChatChannel stores channel metadata for DM, Quest, and Party chats
 type ChatChannel struct {
-	ID        string      `gorm:"type:varchar(100);primaryKey" json:"id"`
-	Type      ChannelType `gorm:"type:varchar(50);not null;index" json:"type"`
-	Name      string      `gorm:"type:varchar(255);not null" json:"name"`
-	QuestID   *uuid.UUID  `gorm:"type:uuid;index" json:"quest_id,omitempty"`
-	PartyID   *uuid.UUID  `gorm:"type:uuid;index" json:"party_id,omitempty"`
-	CreatedBy *uuid.UUID  `gorm:"type:uuid;index" json:"created_by,omitempty"`
-	CreatedAt time.Time   `gorm:"not null" json:"created_at"`
-	UpdatedAt time.Time   `gorm:"not null" json:"updated_at"`
+	ID            string      `gorm:"type:varchar(100);primaryKey" json:"id"`
+	Type          ChannelType `gorm:"type:varchar(50);not null;index" json:"type"`
+	Name          string      `gorm:"type:varchar(255);not null" json:"name"`
+	QuestID       *uuid.UUID  `gorm:"type:uuid;index" json:"quest_id,omitempty"`
+	PartyID       *uuid.UUID  `gorm:"type:uuid;index" json:"party_id,omitempty"`
+	ApplicationID *uuid.UUID  `gorm:"type:uuid;uniqueIndex:idx_chat_channels_application" json:"application_id,omitempty"`
+	CreatedBy     *uuid.UUID  `gorm:"type:uuid;index" json:"created_by,omitempty"`
+	DMKey         *string     `gorm:"type:varchar(100);uniqueIndex:idx_chat_channels_dm_key" json:"-"`
+	EndedAt       *time.Time  `gorm:"type:timestamptz" json:"ended_at,omitempty"`
+	EndedBy       *uuid.UUID  `gorm:"type:uuid" json:"ended_by,omitempty"`
+	CreatedAt     time.Time   `gorm:"not null" json:"created_at"`
+	UpdatedAt     time.Time   `gorm:"not null" json:"updated_at"`
 
 	Members  []ChannelMember       `gorm:"foreignKey:ChannelID;references:ID;constraint:OnDelete:CASCADE" json:"members,omitempty"`
 	Messages []CommunicationRecord `gorm:"foreignKey:ChannelID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
@@ -153,4 +158,3 @@ func (cm *ChannelMember) BeforeCreate(tx *gorm.DB) error {
 	}
 	return nil
 }
-

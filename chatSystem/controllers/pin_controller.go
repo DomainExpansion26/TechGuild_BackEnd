@@ -41,10 +41,13 @@ func (c *PinController) PinMessageHandler(ctx context.Context, input *dto.PinMes
 		if err == services.ErrCannotPinDeletedMessage {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
-		if err == services.ErrMessageNotFound {
+		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.PinMessageOutput{Body: *res}, nil
@@ -67,10 +70,13 @@ func (c *PinController) UnpinMessageHandler(ctx context.Context, input *dto.Unpi
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		if err == services.ErrMessageNotFound {
+		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.UnpinMessageOutput{Body: *res}, nil
@@ -88,9 +94,11 @@ func (c *PinController) ListPinnedMessagesHandler(ctx context.Context, input *dt
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelNotFound {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.ListPinnedMessagesOutput{Body: *res}, nil
 }
-

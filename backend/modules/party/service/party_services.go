@@ -1,14 +1,19 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"log"
 	"techguild-backend/apperrors"
+	"techguild-backend/database/postgres"
 	authrepo "techguild-backend/modules/auth/repository"
 	partydto "techguild-backend/modules/party/dto"
 	partyrepo "techguild-backend/modules/party/repository"
 	"time"
 
 	"techguild-backend/models"
+
+	chatsvc "techguild-chat/services"
 
 	"github.com/google/uuid"
 )
@@ -253,6 +258,7 @@ func (s *PartyService) CreateParty(
 	if err := s.partyRepo.AddMember(&member); err != nil {
 		return nil, err
 	}
+	s.syncPartyChatChannel(party.ID)
 
 	return &partydto.PartyResponse{
 		ID:          party.ID.String(),
@@ -612,12 +618,41 @@ func (s *PartyService) AcceptInvitation(
 
 	// PARTY-101: accept and membership grant are one unit — a failed AddMember
 	// must not leave the invitation marked accepted.
-	return s.partyRepo.WithTransaction(func(tx *partyrepo.PartyRepository) error {
+	if err := s.partyRepo.WithTransaction(func(tx *partyrepo.PartyRepository) error {
 		if err := tx.UpdateInvitation(invitation); err != nil {
 			return err
 		}
 		return tx.AddMember(&member)
-	})
+	}); err != nil {
+		return err
+	}
+	s.syncPartyChatChannel(invitation.PartyID)
+	return nil
+}
+
+func (s *PartyService) syncPartyChatChannel(partyID uuid.UUID) {
+	party, err := s.partyRepo.FindByID(partyID)
+	if err != nil {
+		log.Printf("[PartyService] failed to load party %s for chat sync: %v", partyID, err)
+		return
+	}
+	members, err := s.partyRepo.GetActiveMembersForParty(partyID)
+	if err != nil {
+		log.Printf("[PartyService] failed to load active members for party %s chat sync: %v", partyID, err)
+		return
+	}
+	memberIDs := make([]uuid.UUID, 0, len(members)+1)
+	memberIDs = append(memberIDs, party.LeaderID)
+	for _, member := range members {
+		if member.UserID != party.LeaderID {
+			memberIDs = append(memberIDs, member.UserID)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := chatsvc.NewChannelService(postgres.DB, nil).AutoCreatePartyChannel(ctx, party.ID, party.LeaderID, memberIDs, party.Name); err != nil {
+		log.Printf("[PartyService] failed to sync chat channel for party %s: %v", partyID, err)
+	}
 }
 
 func (s *PartyService) RejectInvitation(
@@ -684,7 +719,11 @@ func (s *PartyService) RemoveMember(
 		return errors.New("member not found")
 	}
 
-	return s.partyRepo.DeleteMember(member)
+	if err := s.partyRepo.DeleteMember(member); err != nil {
+		return err
+	}
+	s.syncPartyChatChannel(party.ID)
+	return nil
 }
 
 // leave the party
@@ -712,7 +751,11 @@ func (s *PartyService) LeaveParty(
 		return errors.New("member not found")
 	}
 
-	return s.partyRepo.DeleteMember(member)
+	if err := s.partyRepo.DeleteMember(member); err != nil {
+		return err
+	}
+	s.syncPartyChatChannel(party.ID)
+	return nil
 }
 
 // create protfolio

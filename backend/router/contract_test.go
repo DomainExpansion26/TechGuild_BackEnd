@@ -52,10 +52,10 @@ func registerAllRoutes(api huma.API) {
 	walletrt.RegisterPayoutMethodRoutes(api, nil)
 	paymentsrt.RegisterWebhookRoutes(api, nil)
 
-	// ChatSystem (techguild-chat): the same 18 /v1/communication/* endpoints
+	// ChatSystem (techguild-chat): the same 20 /v1/communication/* endpoints
 	// main() wires. A nil redis client and nil controllers are fine here —
 	// no handler or middleware body runs during spec rendering.
-	chatroutes.RegisterCommunicationRoutes(api, nil, nil, nil, nil, nil, nil, nil, nil)
+	chatroutes.RegisterCommunicationRoutes(api, nil, "", nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 func buildTestAPI(t *testing.T) huma.API {
@@ -231,8 +231,9 @@ var bodylessOps = map[string]struct{}{
 	"set-primary-client-payment-method": {},
 	"set-primary-payout-method":         {},
 	"publish-quest":                     {},
-	// ChatSystem: path-param-only pin operation, no request body by design.
+	// ChatSystem: path-param-only operations, no request body by design.
 	"pin-channel-message": {},
+	"end-temporary-chat":  {},
 }
 
 func opsOf(item *huma.PathItem) []*huma.Operation {

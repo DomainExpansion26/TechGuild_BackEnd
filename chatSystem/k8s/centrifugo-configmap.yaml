@@ -9,8 +9,6 @@ metadata:
 data:
   config.json: |
     {
-      "token_hmac_secret_key": "${CENTRIFUGO_TOKEN_HMAC_SECRET_KEY}",
-      "api_key": "${CENTRIFUGO_API_KEY}",
       "engine": "redis",
       "redis_address": "${REDIS_ADDRESS}",
       "allowed_origins": [

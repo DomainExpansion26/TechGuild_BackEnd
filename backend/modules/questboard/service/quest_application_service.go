@@ -1,9 +1,11 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"techguild-backend/apperrors"
 	authrepo "techguild-backend/modules/auth/repository"
@@ -11,6 +13,8 @@ import (
 	questboarddto "techguild-backend/modules/questboard/dto"
 	questboardrepo "techguild-backend/modules/questboard/repository"
 	"time"
+
+	chatsvc "techguild-chat/services"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -958,6 +962,20 @@ func (s *questApplicationService) AcceptApplication(userID, questID, application
 		}
 	}
 
+	closeTemporaryChatsForQuest(quest.ID)
+
+	chatChannelID := chat.ID.String()
+	chatCtx, cancelChat := context.WithTimeout(context.Background(), 10*time.Second)
+	chatChannel, chatErr := chatsvc.NewChannelService(postgres.DB, nil).AutoCreateQuestChannel(
+		chatCtx, quest.ID, userUUID, app.PartyID, &app.FreelancerID, quest.Title,
+	)
+	cancelChat()
+	if chatErr != nil {
+		log.Printf("[QuestApplicationService] failed to auto-create chat channel for quest %s: %v", quest.ID, chatErr)
+	} else if chatChannel != nil {
+		chatChannelID = chatChannel.ID
+	}
+
 	resp := &questboarddto.AcceptApplicationResponse{
 		ApplicationID:     app.ID.String(),
 		QuestID:           quest.ID.String(),
@@ -965,7 +983,7 @@ func (s *questApplicationService) AcceptApplication(userID, questID, application
 		FreelancerName:    strings.TrimSpace(app.Freelancer.FirstName + " " + app.Freelancer.LastName),
 		ApplicationStatus: string(app.Status),
 		QuestStatus:       string(quest.Status),
-		ChatChannelID:     chat.ID.String(),
+		ChatChannelID:     chatChannelID,
 		AutoRejectedCount: len(otherApps),
 		AcceptedAt:        now,
 		IsAgency:          app.PartyID != nil,
@@ -1023,6 +1041,7 @@ func (s *questApplicationService) RejectApplication(userID, questID, application
 	if err := s.appRepo.Update(app); err != nil {
 		return nil, fmt.Errorf("failed to reject: %w", err)
 	}
+	closeTemporaryChatsForApplication(app.ID)
 	_ = s.questRepo.CreateQuestActivity(&models.QuestActivity{
 		QuestID:     qUUID,
 		ActorID:     userUUID,
@@ -1072,6 +1091,7 @@ func (s *questApplicationService) WithdrawApplication(userID, questID, applicati
 	if err := s.appRepo.Update(app); err != nil {
 		return nil, fmt.Errorf("failed to withdraw: %w", err)
 	}
+	closeTemporaryChatsForApplication(app.ID)
 	quest, _ := s.questRepo.FindByID(qUUID)
 	questTitle := ""
 	if quest != nil {

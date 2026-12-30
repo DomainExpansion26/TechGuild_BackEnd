@@ -37,6 +37,7 @@ import (
 
 	chatconfig "techguild-chat/config"
 	chatctl "techguild-chat/controllers"
+	chatjobs "techguild-chat/jobs"
 	chatroutes "techguild-chat/routes"
 	chatsvc "techguild-chat/services"
 
@@ -70,6 +71,9 @@ func main() {
 	migration.Migrate()
 
 	jobs.StartCleanupJob()
+
+	stopChatCleanup := chatjobs.StartChatCleanupJob(postgres.DB)
+	defer stopChatCleanup()
 
 	ipResolver, err := utils.NewIPResolver(cfg.TrustedProxies)
 	if err != nil {
@@ -227,6 +231,7 @@ func main() {
 	searchService := chatsvc.NewSearchService(postgres.DB)
 
 	channelController := chatctl.NewChannelController(channelService)
+	temporaryChannelController := chatctl.NewTemporaryChannelController(channelService)
 	messageController := chatctl.NewMessageController(messageService)
 	fileController := chatctl.NewFileController(fileService)
 	reactionController := chatctl.NewReactionController(reactionService)
@@ -280,10 +285,15 @@ func main() {
 
 	paymentsrt.RegisterWebhookRoutes(api, webhookController)
 
-	// ChatSystem (techguild-chat): 18 /v1/communication/* endpoints
-	chatroutes.RegisterCommunicationRoutes(api, postgres.RedisDB,
-		channelController, messageController, fileController,
-		reactionController, pinController, searchController, centrifugoController)
+	// ChatSystem (techguild-chat): 20 /v1/communication/* endpoints
+	chatroutes.RegisterCommunicationRoutes(api, postgres.RedisDB, chatCfg.CentrifugoProxySecret,
+		channelController, temporaryChannelController, messageController, fileController,
+		reactionController, pinController, searchController, centrifugoController,
+		chatroutes.RateLimitConfig{
+			MessagesPerMin: chatCfg.RateLimitMessagesPerMin,
+			FilesPerMin:    chatCfg.RateLimitFilesPerMin,
+			SearchPerMin:   chatCfg.RateLimitSearchPerMin,
+		})
 
 	// -------- DISABLED (project-based, replaced by Quest flow) --------
 	// routes.RegisterContractRoutes(api)

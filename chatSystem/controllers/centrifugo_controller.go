@@ -32,7 +32,7 @@ func (c *CentrifugoController) GetCentrifugoTokenHandler(ctx context.Context, in
 
 	token, exp, err := c.centrifugoService.GenerateConnectionToken(userIDStr)
 	if err != nil {
-		return nil, huma.Error500InternalServerError("Failed to generate Centrifugo token: " + err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.GetCentrifugoTokenOutput{
@@ -60,7 +60,7 @@ func (c *CentrifugoController) CentrifugoSubscribeProxyHandler(ctx context.Conte
 
 	res, err := c.centrifugoService.CheckSubscribePermission(ctx, req.User, req.Channel)
 	if err != nil {
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.CentrifugoSubscribeProxyOutput{Body: *res}, nil

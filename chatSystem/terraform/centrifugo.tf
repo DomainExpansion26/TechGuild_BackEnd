@@ -13,6 +13,7 @@ resource "kubernetes_secret" "centrifugo_secrets" {
   data = {
     api_key               = var.centrifugo_api_key
     token_hmac_secret_key = var.centrifugo_token_hmac_secret_key
+    proxy_static_headers  = jsonencode({ "X-Centrifugo-Proxy-Secret" = var.centrifugo_proxy_secret })
   }
 
   type = "Opaque"
@@ -30,8 +31,6 @@ resource "kubernetes_config_map" "centrifugo_config" {
 
   data = {
     "config.json" = jsonencode({
-      token_hmac_secret_key      = "${var.centrifugo_token_hmac_secret_key}"
-      api_key                    = "${var.centrifugo_api_key}"
       engine                     = "redis"
       redis_address              = var.redis_address
       allowed_origins            = ["https://techguild.io", "https://*.techguild.io", "http://localhost:3000"]
@@ -128,6 +127,16 @@ resource "kubernetes_deployment" "centrifugo" {
               secret_key_ref {
                 name = kubernetes_secret.centrifugo_secrets.metadata[0].name
                 key  = "api_key"
+              }
+            }
+          }
+
+          env {
+            name = "CENTRIFUGO_PROXY_STATIC_HTTP_HEADERS"
+            value_from {
+              secret_key_ref {
+                name = kubernetes_secret.centrifugo_secrets.metadata[0].name
+                key  = "proxy_static_headers"
               }
             }
           }

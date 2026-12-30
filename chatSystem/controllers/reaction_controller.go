@@ -38,13 +38,16 @@ func (c *ReactionController) AddReactionHandler(ctx context.Context, input *dto.
 		if err == services.ErrNotChannelMember {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		if err == services.ErrMessageNotFound {
+		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound {
 			return nil, huma.Error404NotFound(err.Error())
+		}
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
 		}
 		if err == services.ErrInvalidEmoji {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		return nil, internalServerError(err)
 	}
 
 	return &dto.AddReactionOutput{Body: *res}, nil
@@ -72,12 +75,14 @@ func (c *ReactionController) RemoveReactionHandler(ctx context.Context, input *d
 		if err == services.ErrNotChannelMember || err == services.ErrNotReactionOwner {
 			return nil, huma.Error403Forbidden(err.Error())
 		}
-		if err == services.ErrReactionNotFound {
+		if err == services.ErrChannelNotFound || err == services.ErrMessageNotFound || err == services.ErrReactionNotFound {
 			return nil, huma.Error404NotFound(err.Error())
 		}
-		return nil, huma.Error500InternalServerError(err.Error())
+		if err == services.ErrChannelClosed {
+			return nil, huma.Error409Conflict(err.Error())
+		}
+		return nil, internalServerError(err)
 	}
 
 	return &dto.RemoveReactionOutput{Body: *res}, nil
 }
-

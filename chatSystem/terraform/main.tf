@@ -42,6 +42,12 @@ variable "centrifugo_token_hmac_secret_key" {
   description = "HMAC secret key used for signing and verifying connection JWTs"
 }
 
+variable "centrifugo_proxy_secret" {
+  type        = string
+  sensitive   = true
+  description = "Shared secret sent by Centrifugo in X-Centrifugo-Proxy-Secret to authenticate subscribe proxy calls"
+}
+
 variable "backend_subscribe_proxy_url" {
   type        = string
   default     = "http://techguild-backend.techguild.svc.cluster.local:8080/v1/communication/centrifugo/subscribe-proxy"
