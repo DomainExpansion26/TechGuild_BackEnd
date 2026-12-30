@@ -196,6 +196,9 @@ func defaultPrivacySettings() profiledto.GetPrivacySettingsResponse {
 		ProfileVisibility:           "public",
 		ShowEarnings:                true,
 		ShowReviewCount:             true,
+		ShowCompanyDetails:          true,
+		ShowProjectHistory:          true,
+		FinancialDataVisibility:     true,
 		ShowOnlineStatus:            true,
 		AppearInSearch:              true,
 		AnalyticsUsageData:          true,
@@ -293,6 +296,9 @@ func (s *ProfileService) UpdatePrivacySettings(userID string, req profiledto.Upd
 
 	mergeOptionalBool(&settings.ShowEarnings, req.ShowEarnings)
 	mergeOptionalBool(&settings.ShowReviewCount, req.ShowReviewCount)
+	mergeOptionalBool(&settings.ShowCompanyDetails, req.ShowCompanyDetails)
+	mergeOptionalBool(&settings.ShowProjectHistory, req.ShowProjectHistory)
+	mergeOptionalBool(&settings.FinancialDataVisibility, req.FinancialDataVisibility)
 	mergeOptionalBool(&settings.ShowOnlineStatus, req.ShowOnlineStatus)
 	mergeOptionalBool(&settings.AppearInSearch, req.AppearInSearch)
 	mergeOptionalBool(&settings.AnalyticsUsageData, req.AnalyticsUsageData)

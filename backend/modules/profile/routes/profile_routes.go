@@ -9,6 +9,8 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 )
 
+const maxIndividualCreateBodyBytes = 2*utils.MaxUploadBytes + 1024*1024
+
 func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 	authMw := huma.Middlewares{middleware.AuthMiddlewareHuma(api)}
 
@@ -123,6 +125,25 @@ func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 
 	huma.Register(api, huma.Operation{
 		Security:    []map[string][]string{{"BearerAuth": {}}},
+		OperationID: "update-profile-slug",
+		Method:      "PATCH",
+		Path:        "/v1/profile/slug",
+		Tags:        []string{"Common / Profile & Verification"},
+		Summary:     "[Common] Update public profile slug",
+		Middlewares: authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: profiledto.UpdateSlugRequest{
+						Slug: "fujel-patel",
+					},
+				},
+			},
+		},
+	}, c.UpdateSlugHandler)
+
+	huma.Register(api, huma.Operation{
+		Security:    []map[string][]string{{"BearerAuth": {}}},
 		OperationID: "get-user-points",
 		Method:      "GET",
 		Path:        "/v1/profile/points",
@@ -151,43 +172,15 @@ func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 	// }, c.DeprecatedProfileCreateHandler)
 
 	huma.Register(api, huma.Operation{
-		Security:    []map[string][]string{{"BearerAuth": {}}},
-		OperationID: "create-individual-profile",
-		Method:      "POST",
-		Path:        "/v1/profile/individual",
-		Tags:        []string{"Freelancer / Profile & Verification"},
-		Summary:     "[Freelancer] Create individual profile",
-		Middlewares: authMw,
-		RequestBody: &huma.RequestBody{
-			Content: map[string]*huma.MediaType{
-				"application/json": {
-					Example: profiledto.CreateIndividualProfileRequest{
-						Country:           utils.Ptr("India"),
-						City:              utils.Ptr("Bengaluru"),
-						TimeZone:          utils.Ptr("Asia/Kolkata"),
-						Headline:          utils.Ptr("Lead Backend Engineer"),
-						Bio:               utils.Ptr("Backend engineer with 8 years building Go services for fintech and logistics."),
-						ExperienceLevel:   utils.Ptr("senior"),
-						Availability:      utils.Ptr("full-time"),
-						Skills:            utils.Ptr([]string{"Go", "React", "PostgreSQL"}),
-						ToolsTechnologies: utils.Ptr([]string{"Docker", "Kubernetes", "Git"}),
-						ServiceCategories: utils.Ptr([]string{"Web Development", "Backend Development"}),
-						PortfolioURL:      utils.Ptr("https://cdn.techguild.in/portfolio/ananya-iyer"),
-						GithubURL:         utils.Ptr("https://github.com/ananya-iyer"),
-						LinkedinURL:       "https://linkedin.com/in/ananya-iyer",
-						ResumeURL:         "https://cdn.techguild.in/resumes/ananya-iyer.pdf",
-						DateOfBirth:       utils.Ptr("1990-01-15"),
-						Gender:            utils.Ptr("female"),
-						AvatarURL:         utils.Ptr("https://cdn.techguild.in/avatars/ananya-iyer.png"),
-						CoverURL:          utils.Ptr("https://cdn.techguild.in/covers/ananya-iyer.png"),
-						HoursPerWeek:      utils.Ptr(40),
-						PreferredLanguage: utils.Ptr("en"),
-						Phone:             utils.Ptr("+919812345678"),
-						TermsConfirmed:    utils.Ptr(true),
-					},
-				},
-			},
-		},
+		Security:     []map[string][]string{{"BearerAuth": {}}},
+		OperationID:  "create-individual-profile",
+		Method:       "POST",
+		Path:         "/v1/profile/individual",
+		Tags:         []string{"Freelancer / Profile & Verification"},
+		Summary:      "[Freelancer] Create individual profile",
+		Description:  "Creates a freelancer profile as `multipart/form-data`. Profile fields are form fields; `resume` is a required PDF file and `avatar` is an optional JPEG, PNG, or WebP file. Files are uploaded to Cloudinary and rolled back if profile creation fails. Maximum file size: 2 MiB each. Returns the generated public profile slug.",
+		MaxBodyBytes: maxIndividualCreateBodyBytes,
+		Middlewares:  authMw,
 	}, c.CreateIndividualProfileHandler)
 
 	huma.Register(api, huma.Operation{
