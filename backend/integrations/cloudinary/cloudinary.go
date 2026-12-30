@@ -222,6 +222,87 @@ func UploadDeliverableToCloudinary(file multipart.File, filename string) (string
 	return resp.SecureURL, nil
 }
 
+// UploadHelpTicketAttachment uploads a help & support ticket attachment to
+// Cloudinary. Images are stored as image resources and PDF/DOCX files as raw
+// resources. It returns the secure URL, public id, and Cloudinary resource type
+// needed to clean up the asset if the database write fails.
+func UploadHelpTicketAttachment(file multipart.File, filename string) (string, string, string, error) {
+	ext := strings.ToLower(filepath.Ext(filename))
+	resourceType, expectedMIME, err := helpAttachmentResource(ext)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	mtype, err := detectMIME(file)
+	if err != nil {
+		return "", "", "", err
+	}
+	if mtype != expectedMIME {
+		return "", "", "", fmt.Errorf("%w: expected %s, got %s", apperrors.ErrInvalidFileType, expectedMIME, mtype)
+	}
+
+	cld, err := getCloudinaryClient()
+	if err != nil {
+		return "", "", "", err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), cloudinaryTimeout)
+	defer cancel()
+
+	safeName := sanitizeCloudinaryPublicID(filename)
+	if safeName == "" {
+		safeName = "attachment" + ext
+	}
+	publicID := fmt.Sprintf("help_%d_%s", time.Now().UnixNano(), safeName)
+
+	resp, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{
+		PublicID:     publicID,
+		Folder:       "help_support_tickets",
+		ResourceType: resourceType,
+	})
+	if err != nil {
+		return "", "", "", err
+	}
+
+	return resp.SecureURL, resp.PublicID, resourceType, nil
+}
+
+func helpAttachmentResource(ext string) (string, string, error) {
+	switch ext {
+	case ".png":
+		return "image", "image/png", nil
+	case ".jpg", ".jpeg":
+		return "image", "image/jpeg", nil
+	case ".pdf":
+		return "raw", "application/pdf", nil
+	case ".docx":
+		return "raw", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil
+	default:
+		return "", "", fmt.Errorf("%w: unsupported help attachment extension %q", apperrors.ErrInvalidFileType, ext)
+	}
+}
+
+func sanitizeCloudinaryPublicID(name string) string {
+	base := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '.', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
+}
+
 // detectMIME inspects file content (not just the filename) and resets the
 // file's read position so the caller can upload it afterwards.
 func detectMIME(file multipart.File) (string, error) {
