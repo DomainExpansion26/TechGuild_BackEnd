@@ -23,6 +23,9 @@ type GetPrivacySettingsResponse struct {
 	ProfileVisibility           string `json:"profile_visibility" required:"true" enum:"public,private" example:"public"`
 	ShowEarnings                bool   `json:"show_earnings" example:"true"`
 	ShowReviewCount             bool   `json:"show_review_count" example:"true"`
+	ShowCompanyDetails          bool   `json:"show_company_details" example:"true"`
+	ShowProjectHistory          bool   `json:"show_project_history" example:"true"`
+	FinancialDataVisibility     bool   `json:"financial_data_visibility" example:"true"`
 	ShowOnlineStatus            bool   `json:"show_online_status" example:"true"`
 	AppearInSearch              bool   `json:"appear_in_search" example:"true"`
 	AnalyticsUsageData          bool   `json:"analytics_usage_data" example:"true"`
@@ -181,6 +184,9 @@ type UpdatePrivacyRequest struct {
 	ProfileVisibility           string `json:"profile_visibility,omitempty" enum:"public,private" example:"public"`
 	ShowEarnings                *bool  `json:"show_earnings,omitempty" example:"true"`
 	ShowReviewCount             *bool  `json:"show_review_count,omitempty" example:"true"`
+	ShowCompanyDetails          *bool  `json:"show_company_details,omitempty" example:"true"`
+	ShowProjectHistory          *bool  `json:"show_project_history,omitempty" example:"true"`
+	FinancialDataVisibility     *bool  `json:"financial_data_visibility,omitempty" example:"true"`
 	ShowOnlineStatus            *bool  `json:"show_online_status,omitempty" example:"true"`
 	AppearInSearch              *bool  `json:"appear_in_search,omitempty" example:"true"`
 	AnalyticsUsageData          *bool  `json:"analytics_usage_data,omitempty" example:"true"`

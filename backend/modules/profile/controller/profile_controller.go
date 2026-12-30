@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -26,7 +27,7 @@ func NewProfileController(cfg *config.Config) *ProfileController {
 	return &ProfileController{cfg: cfg}
 }
 
-// ---------- CreateIndividualProfile (JSON body version) ----------
+// ---------- CreateIndividualProfile (multipart form + files) ----------
 
 func (c *ProfileController) CreateIndividualProfileHandler(ctx context.Context, input *profiledto.IndividualProfileInput) (*profiledto.IndividualProfileOutput, error) {
 	userID, err := utils.GetUserIDFromHumaContext(ctx)
@@ -34,8 +35,49 @@ func (c *ProfileController) CreateIndividualProfileHandler(ctx context.Context, 
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
+	form := input.RawBody.Data()
+	avatar := form.Avatar
+	if avatar.File != nil {
+		defer func() { _ = avatar.File.Close() }()
+	}
+	resume := form.Resume
+	if resume.File != nil {
+		defer func() { _ = resume.File.Close() }()
+	}
+
+	if resume.File == nil || !resume.IsSet {
+		return nil, huma.Error400BadRequest("resume file is required")
+	}
+	if strings.ToLower(filepath.Ext(resume.Filename)) != ".pdf" {
+		return nil, huma.Error400BadRequest("only PDF files are allowed")
+	}
+	if resume.Size > utils.MaxUploadBytes {
+		return nil, huma.Error400BadRequest("file size exceeds 2MB limit")
+	}
+
+	if avatar.File != nil {
+		ext := strings.ToLower(filepath.Ext(avatar.Filename))
+		if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
+			return nil, huma.Error400BadRequest("only JPG, PNG, and WebP images are allowed")
+		}
+		if avatar.Size > utils.MaxUploadBytes {
+			return nil, huma.Error400BadRequest("file size exceeds 2MB limit")
+		}
+	}
+
+	now := time.Now().Unix()
+	avatarFilename := fmt.Sprintf("%s-avatar-%d", userID, now)
+	resumeFilename := fmt.Sprintf("%s-resume-%d", userID, now)
+
 	profileService := profilesvc.NewProfileService(c.cfg)
-	slug, err := profileService.CreateIndividualProfile(userID, input.Body)
+	slug, err := profileService.CreateIndividualProfile(
+		userID,
+		individualCreateRequestFromForm(form),
+		avatar.File,
+		avatarFilename,
+		resume.File,
+		resumeFilename,
+	)
 	if err != nil {
 		return nil, mapProfileError(err)
 	}
@@ -45,6 +87,79 @@ func (c *ProfileController) CreateIndividualProfileHandler(ctx context.Context, 
 			Message:       "Individual profile created successfully",
 			PublicUrlSlug: slug},
 	}, nil
+}
+
+func individualCreateRequestFromForm(form *profiledto.CreateIndividualProfileForm) profiledto.CreateIndividualProfileRequest {
+	req := profiledto.CreateIndividualProfileRequest{
+		LinkedinURL:       form.LinkedinURL,
+		Phone:             optionalFormString(form.Phone),
+		CoverURL:          optionalFormString(form.CoverURL),
+		Bio:               optionalFormString(form.Bio),
+		Country:           optionalFormString(form.Country),
+		City:              optionalFormString(form.City),
+		Headline:          optionalFormString(form.Headline),
+		PreferredLanguage: optionalFormString(form.PreferredLanguage),
+		TimeZone:          optionalFormString(form.TimeZone),
+		ExperienceLevel:   optionalFormString(form.ExperienceLevel),
+		Availability:      optionalFormString(form.Availability),
+		PortfolioURL:      optionalFormString(form.PortfolioURL),
+		GithubURL:         optionalFormString(form.GithubURL),
+		TermsConfirmed:    utils.Ptr(form.TermsConfirmed),
+	}
+	if dateOfBirth := optionalFormString(form.DateOfBirth); dateOfBirth != nil {
+		req.DateOfBirth = dateOfBirth
+	}
+	if form.HoursPerWeek > 0 {
+		req.HoursPerWeek = utils.Ptr(form.HoursPerWeek)
+	}
+	if skills := normalizeFormStringList(form.Skills); len(skills) > 0 {
+		req.Skills = &skills
+	}
+	if tools := normalizeFormStringList(form.ToolsTechnologies); len(tools) > 0 {
+		req.ToolsTechnologies = &tools
+	}
+	if categories := normalizeFormStringList(form.ServiceCategories); len(categories) > 0 {
+		req.ServiceCategories = &categories
+	}
+	return req
+}
+
+func optionalFormString(value string) *string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	v := value
+	return &v
+}
+
+// normalizeFormStringList accepts repeated multipart fields, a comma-separated
+// field value, and a JSON array string (the three common ways browsers submit
+// list fields in multipart/form-data).
+func normalizeFormStringList(values []string) []string {
+	var out []string
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var decoded []string
+			if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+				for _, item := range decoded {
+					if item = strings.TrimSpace(item); item != "" {
+						out = append(out, item)
+					}
+				}
+				continue
+			}
+		}
+		for _, part := range strings.Split(trimmed, ",") {
+			if item := strings.TrimSpace(part); item != "" {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
 }
 
 // ---------- UpdateIndividualProfile ----------
@@ -145,6 +260,28 @@ func (c *ProfileController) UpdateClientProfileHandler(ctx context.Context, inpu
 		Body: profiledto.CreateProfileResponse{
 			Message:       "Client profile updated successfully",
 			PublicUrlSlug: slug},
+	}, nil
+}
+
+// ---------- UpdateSlug ----------
+
+func (c *ProfileController) UpdateSlugHandler(ctx context.Context, input *profiledto.UpdateSlugInput) (*profiledto.UpdateSlugOutput, error) {
+	userID, err := utils.GetUserIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
+	profileService := profilesvc.NewProfileService(c.cfg)
+	slug, err := profileService.UpdateSlug(userID, input.Body.Slug)
+	if err != nil {
+		return nil, mapProfileError(err)
+	}
+
+	return &profiledto.UpdateSlugOutput{
+		Body: profiledto.CreateProfileResponse{
+			Message:       "Public profile slug updated successfully",
+			PublicUrlSlug: slug,
+		},
 	}, nil
 }
 
@@ -523,6 +660,8 @@ func mapProfileError(err error) error {
 		return huma.Error400BadRequest(err.Error())
 	case errors.Is(err, apperrors.ErrProfilePrivate):
 		return huma.Error404NotFound("this profile is private")
+	case errors.Is(err, apperrors.ErrSlugTaken):
+		return huma.Error409Conflict(err.Error())
 	default:
 		log.Printf("[profile] unhandled error: %v", err)
 		return huma.Error500InternalServerError("internal server error")
