@@ -178,9 +178,39 @@ func RegisterProfileRoutes(api huma.API, c *profilectl.ProfileController) {
 		Path:         "/v1/profile/individual",
 		Tags:         []string{"Freelancer / Profile & Verification"},
 		Summary:      "[Freelancer] Create individual profile",
-		Description:  "Creates a freelancer profile as `multipart/form-data`. Profile fields are form fields; `resume` is a required PDF file and `avatar` is an optional JPEG, PNG, or WebP file. Files are uploaded to Cloudinary and rolled back if profile creation fails. Maximum file size: 2 MiB each. Returns the generated public profile slug.",
+		Description:  "Creates a freelancer profile from a JSON body. Avatar and resume files are uploaded beforehand via POST /v1/profile/avatar and /v1/profile/upload-resume; their Cloudinary URLs are sent as `avatar_url`/`resume_url` (`resume_url` is required).",
 		MaxBodyBytes: maxIndividualCreateBodyBytes,
 		Middlewares:  authMw,
+		RequestBody: &huma.RequestBody{
+			Content: map[string]*huma.MediaType{
+				"application/json": {
+					Example: profiledto.CreateIndividualProfileRequest{
+						Country:           utils.Ptr("India"),
+						City:              utils.Ptr("Bengaluru"),
+						TimeZone:          utils.Ptr("Asia/Kolkata"),
+						Headline:          utils.Ptr("Lead Backend Engineer"),
+						Bio:               utils.Ptr("Backend engineer with 8 years building Go services for fintech and logistics."),
+						ExperienceLevel:   utils.Ptr("senior"),
+						Availability:      utils.Ptr("full-time"),
+						Skills:            utils.Ptr([]string{"Go", "React", "PostgreSQL"}),
+						ToolsTechnologies: utils.Ptr([]string{"Docker", "Kubernetes", "Git"}),
+						ServiceCategories: utils.Ptr([]string{"Web Development", "Backend Development"}),
+						PortfolioURL:      utils.Ptr("https://cdn.techguild.in/portfolio/ananya-iyer"),
+						GithubURL:         utils.Ptr("https://github.com/ananya-iyer"),
+						LinkedinURL:       "https://linkedin.com/in/ananya-iyer",
+						ResumeURL:         "https://cdn.techguild.in/resumes/ananya-iyer.pdf",
+						DateOfBirth:       utils.Ptr("1990-01-15"),
+						Gender:            utils.Ptr("female"),
+						AvatarURL:         utils.Ptr("https://cdn.techguild.in/avatars/ananya-iyer.png"),
+						CoverURL:          utils.Ptr("https://cdn.techguild.in/covers/ananya-iyer.png"),
+						HoursPerWeek:      utils.Ptr(40),
+						PreferredLanguage: utils.Ptr("en"),
+						Phone:             utils.Ptr("+919812345678"),
+						TermsConfirmed:    utils.Ptr(true),
+					},
+				},
+			},
+		},
 	}, c.CreateIndividualProfileHandler)
 
 	huma.Register(api, huma.Operation{
