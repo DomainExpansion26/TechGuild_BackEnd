@@ -15,10 +15,10 @@ from app import image_preprocess
 from app.image_preprocess import (
     CARD_HEIGHT,
     CARD_WIDTH,
-    crop_top_half,
-    detect_card_region,
+    detect_card_region_yolo,
     enhance_document,
     preprocess_selfie_for_ocr,
+    preprocess_selfie_image,
 )
 
 try:  # pragma: no cover - depends on the installed environment
@@ -40,14 +40,6 @@ def _blank(height: int, width: int, colour: int = 0):
     return np.full((height, width, 3), colour, dtype=np.uint8)
 
 
-def _white_card_frame(height: int = 800, width: int = 1000, angle: float = 10.0):
-    """Black frame with a white rotated 500x300 card in the middle."""
-    frame = _blank(height, width, 0)
-    box = cv2.boxPoints(((width / 2, height / 2), (500, 300), angle))
-    cv2.drawContours(frame, [np.int32(box)], -1, (255, 255, 255), -1)
-    return frame
-
-
 def _encode(image) -> bytes:
     ok, buffer = cv2.imencode(".png", image)
     assert ok
@@ -61,16 +53,14 @@ def _encode(image) -> bytes:
 
 def test_module_exposes_public_api():
     """The worker imports this module unconditionally, so it must be importable."""
-    assert image_preprocess.STRATEGY_CARD_EXTRACTED == "card_extracted"
-    assert image_preprocess.STRATEGY_TOP_HALF_CROP == "top_half_crop"
+    assert image_preprocess.STRATEGY_CARD_EXTRACTED == "yolo_card_extracted"
+    assert image_preprocess.STRATEGY_ROTATED == "auto_rotated_fallback"
     assert image_preprocess.STRATEGY_FULL_IMAGE == "full_image"
-    assert image_preprocess.STRATEGY_DECODE_FAILED == "decode_failed"
     assert image_preprocess.CARD_WIDTH == 1000
     assert image_preprocess.CARD_HEIGHT == 630
     for name in (
-        "detect_card_region",
+        "detect_card_region_yolo",
         "enhance_document",
-        "crop_top_half",
         "preprocess_selfie_for_ocr",
         "preprocess_selfie_image",
     ):
@@ -83,7 +73,6 @@ def test_preprocess_selfie_for_ocr_decode_fails():
     assert result["strategy"] == "decode_failed"
     assert result["images"] == []
     assert result["card_detected"] is False
-    assert result["decode_error"] == "decode_failed"
 
 
 def test_preprocess_selfie_for_ocr_empty_bytes_decode_fails():
@@ -94,99 +83,58 @@ def test_preprocess_selfie_for_ocr_empty_bytes_decode_fails():
 
 
 def test_preprocess_selfie_image_none_is_decode_failed():
-    result = image_preprocess.preprocess_selfie_image(None)
+    result = preprocess_selfie_image(None)
 
     assert result["strategy"] == "decode_failed"
     assert result["images"] == []
 
 
 def test_preprocess_selfie_image_without_opencv_hands_back_original(monkeypatch):
-    """Degrades to the Phase A behaviour: OCR the frame that was fetched."""
+    """Degrades to the baseline behaviour: OCR the frame that was fetched."""
     monkeypatch.setattr(image_preprocess, "HAS_CV2", False)
     monkeypatch.setattr(image_preprocess, "HAS_NUMPY", False)
     marker = object()
 
-    result = image_preprocess.preprocess_selfie_image(marker)
+    result = preprocess_selfie_image(marker)
 
     assert result["strategy"] == "full_image"
     assert result["images"] == [marker]
     assert result["card_detected"] is False
-    assert result["decode_error"] is None
 
 
 def test_preprocess_selfie_image_tolerates_unexpected_input():
     """A non-array payload must not raise; it just falls back to full image."""
     marker = object()
 
-    result = image_preprocess.preprocess_selfie_image(marker)
+    result = preprocess_selfie_image(marker)
 
     assert result["strategy"] in {"full_image", "decode_failed"}
     assert result["card_detected"] is False
 
 
-def test_detect_card_region_tolerates_unexpected_input():
-    assert detect_card_region(object()) is None
+def test_detect_card_region_yolo_tolerates_unexpected_input():
+    assert detect_card_region_yolo(object()) is None
 
 
 def test_enhance_document_tolerates_none():
     assert enhance_document(None) is None
 
 
-def test_crop_top_half_tolerates_none():
-    assert crop_top_half(None) is None
-
-
 # ---------------------------------------------------------------------------
-# detect_card_region
+# detect_card_region_yolo
 # ---------------------------------------------------------------------------
 
 
 @requires_cv
-def test_detect_card_region_white_card_on_black_bg():
-    frame = _white_card_frame()
+def test_detect_card_region_yolo_returns_none_without_session(monkeypatch):
+    monkeypatch.setattr(image_preprocess, "_yolo_session", None)
+    monkeypatch.setattr(image_preprocess, "HAS_ORT", False)
 
-    warped = detect_card_region(frame)
-
-    assert warped is not None
-    assert warped.shape == (CARD_HEIGHT, CARD_WIDTH, 3)
-    assert warped.mean() > 200
-
-
-@requires_cv
-def test_detect_card_region_returns_none_on_solid_color():
-    solid = _blank(600, 800, 128)
-
-    assert detect_card_region(solid) is None
-
-
-@requires_cv
-def test_detect_card_region_returns_none_if_too_small():
-    """A card covering well under 10% of the frame is not the subject."""
-    frame = _blank(1200, 1200, 0)
-    box = cv2.boxPoints(((600, 600), (150, 90), 0))
-    cv2.drawContours(frame, [np.int32(box)], -1, (255, 255, 255), -1)
-
-    assert detect_card_region(frame) is None
-
-
-@requires_cv
-def test_detect_card_region_returns_none_if_frame_filling():
-    """An outline covering most of the frame is the image border, not a card."""
-    frame = _blank(600, 800, 0)
-    cv2.rectangle(frame, (2, 2), (797, 597), (255, 255, 255), -1)
-
-    assert detect_card_region(frame) is None
-
-
-@requires_cv
-def test_detect_card_region_returns_none_without_opencv(monkeypatch):
-    monkeypatch.setattr(image_preprocess, "HAS_CV2", False)
-
-    assert detect_card_region(_white_card_frame()) is None
+    assert detect_card_region_yolo(_blank(600, 800, 128)) is None
 
 
 # ---------------------------------------------------------------------------
-# enhance_document / crop_top_half
+# enhance_document
 # ---------------------------------------------------------------------------
 
 
@@ -228,59 +176,39 @@ def test_enhance_document_returns_input_without_opencv(monkeypatch):
     assert enhance_document(flat) is flat
 
 
-@requires_cv
-def test_crop_top_half_shape():
-    frame = _blank(1000, 800, 200)
-
-    cropped = crop_top_half(frame)
-
-    assert cropped.shape == (600, 800, 3)
-
-
-@requires_cv
-def test_crop_top_half_on_tiny_image_returns_input():
-    tiny = _blank(3, 4, 200)
-
-    assert crop_top_half(tiny).shape == tiny.shape
-
-
 # ---------------------------------------------------------------------------
 # preprocess_selfie_for_ocr
 # ---------------------------------------------------------------------------
 
 
 @requires_cv
-def test_preprocess_selfie_for_ocr_with_card():
-    frame = _white_card_frame()
+def test_preprocess_selfie_for_ocr_with_card(monkeypatch):
+    frame = _blank(800, 1000, 90)
+    card = _blank(CARD_HEIGHT, CARD_WIDTH, 200)
+    monkeypatch.setattr(
+        image_preprocess, "detect_card_region_yolo", lambda image: card
+    )
 
     result = preprocess_selfie_for_ocr(_encode(frame))
 
     assert result["card_detected"] is True
-    assert result["strategy"] == "card_extracted"
-    assert len(result["images"]) >= 1
+    assert result["strategy"] == "yolo_card_extracted"
+    # The enhanced warped card leads; six fallback frames follow it.
+    assert len(result["images"]) == 7
     assert result["images"][0].shape == (CARD_HEIGHT, CARD_WIDTH, 3)
-    # The second attempt is the enhanced full frame, for fallback OCR.
-    assert result["images"][-1].shape == frame.shape
+    assert result["images"][1].shape == frame.shape
 
 
 @requires_cv
-def test_preprocess_selfie_for_ocr_no_card_small_image():
+def test_preprocess_selfie_for_ocr_without_card_uses_rotated_fallbacks(monkeypatch):
     frame = _blank(400, 300, 90)
+    monkeypatch.setattr(
+        image_preprocess, "detect_card_region_yolo", lambda image: None
+    )
 
     result = preprocess_selfie_for_ocr(_encode(frame))
 
-    assert result["strategy"] in {"full_image", "top_half_crop"}
+    assert result["strategy"] == "auto_rotated_fallback"
     assert result["card_detected"] is False
-    assert len(result["images"]) >= 1
-
-
-@requires_cv
-def test_preprocess_selfie_for_ocr_no_card_tall_image_crops_band():
-    frame = _blank(2000, 1000, 90)
-
-    result = preprocess_selfie_for_ocr(_encode(frame))
-
-    assert result["strategy"] == "top_half_crop"
-    assert len(result["images"]) == 2
-    assert result["images"][0].shape == (1200, 1000, 3)
-    assert result["images"][-1].shape == frame.shape
+    assert len(result["images"]) == 6
+    assert result["images"][0].shape == frame.shape

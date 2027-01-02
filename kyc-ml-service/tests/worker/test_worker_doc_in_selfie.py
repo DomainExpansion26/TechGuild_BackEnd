@@ -805,3 +805,50 @@ def test_selfie_ocr_decode_failed_when_no_images(monkeypatch):
     assert result["images_tried"] == 0
     assert result["confidence"] == 0.0
     assert result["_internal_aadhaar_number"] is None
+
+
+def test_selfie_ocr_ignores_aadhaar_below_min_confidence(monkeypatch):
+    loader = _loader_with(monkeypatch, SELFIE_LINES, min_confidence=0.60)
+    engine = _SequencedOCR(
+        [
+            [("2345 6789 0124", 0.30)],
+            [("PATEL FUJEL", 0.80), ("DOB: 16/05/2003", 0.80)],
+        ]
+    )
+    loader.ocr_engine = engine
+    _patch_preprocess(
+        monkeypatch,
+        strategy="full_image",
+        card_detected=False,
+        images=["low-aadhaar", "confident-no-aadhaar"],
+    )
+
+    result = loader.run_selfie_document_ocr(SELFIE_DOC, _FakeCache())
+
+    assert result["aadhaar_number"] is None
+    assert result["_internal_aadhaar_number"] is None
+    assert result["confidence"] == pytest.approx(0.80)
+    assert result["error"] is None
+
+
+def test_selfie_ocr_keeps_higher_confidence_over_lower_aadhaar(monkeypatch):
+    loader = _loader_with(monkeypatch, SELFIE_LINES, min_confidence=0.60)
+    engine = _SequencedOCR(
+        [
+            [("PATEL FUJEL", 0.95), ("DOB: 16/05/2003", 0.95)],
+            [("2345 6789 0124", 0.70)],
+        ]
+    )
+    loader.ocr_engine = engine
+    _patch_preprocess(
+        monkeypatch,
+        strategy="full_image",
+        card_detected=False,
+        images=["confident-frame", "lower-aadhaar-frame"],
+    )
+
+    result = loader.run_selfie_document_ocr(SELFIE_DOC, _FakeCache())
+
+    assert result["aadhaar_number"] is None
+    assert result["confidence"] == pytest.approx(0.95)
+    assert result["dob"] == "16/05/2003"

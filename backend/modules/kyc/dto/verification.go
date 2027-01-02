@@ -185,6 +185,15 @@ type VerificationAIScores struct {
 	OCRConfidence  *float64 `json:"ocr_confidence,omitempty"`
 	OCRName        *string  `json:"ocr_name,omitempty"`
 	OCRDOB         *string  `json:"ocr_dob,omitempty"`
+
+	DocumentInSelfieDecision *string  `json:"document_in_selfie_decision,omitempty"`
+	DocumentInSelfieScore    *float64 `json:"document_in_selfie_score,omitempty"`
+	DocumentInSelfieMatch    *bool    `json:"document_in_selfie_match,omitempty"`
+
+	BusinessDecision    *string  `json:"business_decision,omitempty"`
+	BusinessDocsScore   *float64 `json:"business_docs_score,omitempty"`
+	BusinessDocsReason  *string  `json:"business_docs_reason,omitempty"`
+	BusinessDocsSignals []string `json:"business_docs_signals,omitempty"`
 }
 
 // VerificationDocRef is a document reference for admin review (type + URL).

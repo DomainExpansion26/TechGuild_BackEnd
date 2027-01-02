@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -328,3 +329,64 @@ def test_fetch_primary_document_bytes_returns_none_when_empty():
 
     assert result is None
     fetch.assert_not_called()
+
+
+def test_fetch_primary_document_bytes_prefers_aadhaar_over_other_govt(monkeypatch):
+    documents = [
+        {"type": "pan_card", "url": "https://cdn.example/pan.jpg"},
+        {"type": "aadhaar", "url": "https://cdn.example/aadhaar.jpg"},
+    ]
+
+    with patch.object(
+        worker, "_fetch_document_bytes", return_value=b"aadhaar-bytes"
+    ) as fetch:
+        result = worker._fetch_primary_document_bytes(documents)
+
+    assert result == b"aadhaar-bytes"
+    fetch.assert_called_once_with("https://cdn.example/aadhaar.jpg")
+
+
+def test_fetch_primary_document_bytes_ignores_non_govt_documents():
+    documents = [{"type": "selfie", "url": "https://cdn.example/selfie.jpg"}]
+
+    with patch.object(worker, "_fetch_document_bytes") as fetch:
+        result = worker._fetch_primary_document_bytes(documents)
+
+    assert result is None
+    fetch.assert_not_called()
+
+
+def test_qr_decode_concurrency_cap(monkeypatch):
+    _settings(
+        monkeypatch,
+        qr_max_decode_seconds=1.0,
+        qr_max_concurrent_decodes=1,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    first_result: dict[str, object] = {}
+
+    def _blocking_decode(_image):
+        entered.set()
+        release.wait(timeout=2.0)
+        return "1234567890", "zxing:original"
+
+    monkeypatch.setattr(worker, "decode_qr_text", _blocking_decode)
+
+    def _first_call():
+        try:
+            first_result["value"] = worker._decode_qr_with_timeout(b"x", 1.0)
+        except Exception as exc:  # noqa: BLE001
+            first_result["error"] = exc
+
+    thread = threading.Thread(target=_first_call)
+    thread.start()
+    try:
+        assert entered.wait(timeout=1.0)
+        with pytest.raises(worker._QRDecodeTimeout):
+            worker._decode_qr_with_timeout(b"x", 1.0)
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+
+    assert first_result.get("value") == "1234567890"

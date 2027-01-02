@@ -10,6 +10,7 @@ import (
 	"log"
 	"mime/multipart"
 	"net/netip"
+	"regexp"
 	"strings"
 	"techguild-backend/apperrors"
 	cloudinary "techguild-backend/integrations/cloudinary"
@@ -90,8 +91,8 @@ type VerificationService struct {
 	kycPolicy *config.KYCPolicy
 
 	// uploadDocumentFn is a seam for tests; production uses Cloudinary.
-	// It returns the secure URL and the Cloudinary public id of the upload.
-	uploadDocumentFn func(file multipart.File, filename string) (url, publicID string, err error)
+	// It returns the secure URL, Cloudinary public id and detected MIME type.
+	uploadDocumentFn func(file multipart.File, filename string) (url, publicID, contentType string, err error)
 
 	// Phase 4 rate limiting. All three are wired together by SetRateLimiter;
 	// when attemptsRepo/ipResolver are nil the service falls back to the
@@ -144,6 +145,29 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// limitsForKYCAction returns per-bucket rate limits. Draft edits and document
+// uploads allow normal onboarding + typo/blur retries while still stopping
+// abuse; final submit stays strictly capped because it triggers ML inference.
+func limitsForKYCAction(action models.VerificationAttemptAction) kycrepo.RateLimits {
+	switch action {
+	case models.AttemptActionUpload:
+		return kycrepo.RateLimits{
+			UserHourly: 20, UserDaily: 60,
+			IPHourly: 60, IPDaily: 150,
+		}
+	case models.AttemptActionUpdateIndividual, models.AttemptActionUpdateBusiness, models.AttemptActionUpdateBank:
+		return kycrepo.RateLimits{
+			UserHourly: 30, UserDaily: 100,
+			IPHourly: 90, IPDaily: 300,
+		}
+	default:
+		return kycrepo.RateLimits{
+			UserHourly: 3, UserDaily: 10,
+			IPHourly: 10, IPDaily: 30,
+		}
+	}
+}
+
 func (s *VerificationService) reserveKYCAttempt(
 	ctx context.Context,
 	userID string,
@@ -164,12 +188,7 @@ func (s *VerificationService) reserveKYCAttempt(
 		return "", apperrors.ErrInvalidState
 	}
 
-	limits := kycrepo.RateLimits{
-		UserHourly: 3,
-		UserDaily:  10,
-		IPHourly:   10,
-		IPDaily:    30,
-	}
+	limits := limitsForKYCAction(action)
 
 	ipHash := ""
 	if clientIP.IsValid() {
@@ -307,6 +326,38 @@ func (s *VerificationService) getOrCreateDraft(userID string) (*models.Verificat
 // 2. User Flow: Step-by-Step Updates
 // =====================================================
 
+var (
+	aadhaarIDPattern        = regexp.MustCompile(`^[0-9]{12}$`)
+	panIDPattern            = regexp.MustCompile(`^[A-Z]{5}[0-9]{4}[A-Z]$`)
+	passportIDPattern       = regexp.MustCompile(`^[A-Z0-9]{8}$`)
+	drivingLicenseIDPattern = regexp.MustCompile(`^[A-Z0-9-]{9,16}$`)
+)
+
+// validateIndividualIDNumber enforces the documented per-document ID shape.
+func validateIndividualIDNumber(docType, idNumber string) error {
+	switch docType {
+	case "AADHAAR":
+		if !aadhaarIDPattern.MatchString(idNumber) {
+			return errors.New("invalid aadhaar number: expected 12 digits")
+		}
+	case "PAN":
+		if !panIDPattern.MatchString(idNumber) {
+			return errors.New("invalid PAN: expected 5 letters, 4 digits and 1 letter")
+		}
+	case "PASSPORT":
+		if !passportIDPattern.MatchString(idNumber) {
+			return errors.New("invalid passport number: expected 8 alphanumeric characters")
+		}
+	case "DRIVING_LICENSE":
+		if !drivingLicenseIDPattern.MatchString(idNumber) {
+			return errors.New("invalid driving license number: expected 9 to 16 alphanumeric characters")
+		}
+	default:
+		return fmt.Errorf("invalid document type %q", docType)
+	}
+	return nil
+}
+
 func (s *VerificationService) UpdateIndividualInfo(userID string, req kycdto.UpdateIndividualInfoRequest) error {
 	record, err := s.getOrCreateDraft(userID)
 	if err != nil {
@@ -316,8 +367,17 @@ func (s *VerificationService) UpdateIndividualInfo(userID string, req kycdto.Upd
 	if record.Status != models.VerificationDraft && record.Status != models.VerificationRejected {
 		return apperrors.ErrAlreadySubmitted
 	}
+	if record.Type != models.VerificationIndividual {
+		return apperrors.ErrInvalidDocTypeForAccount
+	}
 
-	govtHash := utils.HashGovtID(req.IDNumber)
+	docType := strings.ToUpper(strings.TrimSpace(req.DocType))
+	idNumber := strings.ToUpper(strings.TrimSpace(req.IDNumber))
+	if err := validateIndividualIDNumber(docType, idNumber); err != nil {
+		return err
+	}
+
+	govtHash := utils.HashGovtID(idNumber)
 
 	// Check Dedup (But don't insert into dedup table yet, wait for approval)
 	exists, err := s.verificationRecordsRepo.GovtHashExists(govtHash)
@@ -330,7 +390,7 @@ func (s *VerificationService) UpdateIndividualInfo(userID string, req kycdto.Upd
 
 	record.GovtIDHash = govtHash
 	// We can use VendorReferenceID to temporarily store the doc type
-	record.VendorReferenceID = req.DocType
+	record.VendorReferenceID = docType
 
 	return s.verificationRecordsRepo.UpdateVerificationRecord(record)
 }
@@ -344,6 +404,9 @@ func (s *VerificationService) UpdateBusinessInfo(userID string, req kycdto.Updat
 	if record.Status != models.VerificationDraft && record.Status != models.VerificationRejected {
 		return apperrors.ErrAlreadySubmitted
 	}
+	if record.Type != models.VerificationBusiness {
+		return apperrors.ErrInvalidDocTypeForAccount
+	}
 
 	panHash := utils.HashBusinessPAN(req.PANNumber)
 
@@ -355,7 +418,14 @@ func (s *VerificationService) UpdateBusinessInfo(userID string, req kycdto.Updat
 		return apperrors.ErrDuplicatePAN
 	}
 
+	encPAN, err := utils.EncryptSecret(req.PANNumber)
+	if err != nil {
+		log.Printf("Business PAN encryption error: %v", err)
+		return errors.New("failed to securely save business info")
+	}
+
 	record.BusinessPANHash = panHash
+	record.BusinessPANEnc = encPAN
 	record.BusinessName = req.CompanyName
 	record.GSTNumber = req.GSTNumber
 	record.RegistrationNumber = req.RegistrationNumber
@@ -409,29 +479,32 @@ func (s *VerificationService) UploadDocument(userID string, docType string, file
 		return nil, apperrors.ErrInvalidDocTypeForAccount
 	}
 
-	// 1. Delete old doc if re-uploading
+	// 1. Collect old docs to replace ONLY AFTER the new upload & DB insert succeed,
+	// so a failed re-upload never destroys the user's existing valid document.
 	existingDocs, _ := s.verificationRecordsRepo.GetDocuments(record.ID.String())
+	isBusinessProof := record.Type == models.VerificationBusiness && (docType == models.DocTypeGSTCert ||
+		docType == models.DocTypePANCard ||
+		docType == models.DocTypeIncCert ||
+		docType == models.DocTypeBizReg)
+	var docsToRemove []models.VerificationDocument
+	removeDocTypes := make([]string, 0, len(existingDocs))
+	seenRemovedType := make(map[string]struct{}, len(existingDocs))
 	for _, d := range existingDocs {
-		if d.DocumentType == docType {
-			// Prefer the stored public_id; fall back to parsing the URL for
-			// older rows that predate public_id being stored (same fallback as
-			// the KYC document cleanup job).
-			publicID := d.PublicID
-			if publicID == "" {
-				publicID = cloudinary.ExtractCloudinaryPublicID(d.FileURL)
+		isSameType := d.DocumentType == docType
+		isOtherBusinessProof := isBusinessProof && (d.DocumentType == models.DocTypeGSTCert ||
+			d.DocumentType == models.DocTypePANCard ||
+			d.DocumentType == models.DocTypeIncCert ||
+			d.DocumentType == models.DocTypeBizReg)
+		if isSameType || isOtherBusinessProof {
+			docsToRemove = append(docsToRemove, d)
+			if _, seen := seenRemovedType[d.DocumentType]; !seen {
+				seenRemovedType[d.DocumentType] = struct{}{}
+				removeDocTypes = append(removeDocTypes, d.DocumentType)
 			}
-			if publicID != "" {
-				// Verification documents are uploaded with the default
-				// "image" resource type, so destroy must use "image" too
-				// ("auto" is not a valid destroy type and was a no-op).
-				_ = cloudinaryDeleteFunc(publicID, "image")
-			}
-			_ = s.verificationRecordsRepo.DeleteDocumentByType(record.ID.String(), docType)
-			break
 		}
 	}
 
-	// 2. Upload to Cloudinary
+	// 2. Upload new file to Cloudinary first
 	finalFilename := fmt.Sprintf("%s_%s_%s", userID, docType, uuid.New().String())
 
 	// ✅ FIXED: Pass `file` directly (no need to call Open() as Huma already opened it)
@@ -439,32 +512,46 @@ func (s *VerificationService) UploadDocument(userID string, docType string, file
 	if upload == nil {
 		upload = cloudinary.UploadVerificationDocument
 	}
-	fileURL, publicID, err := upload(file, finalFilename)
+	fileURL, publicID, contentType, err := upload(file, finalFilename)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid file type") {
+		if errors.Is(err, apperrors.ErrInvalidFileType) || strings.Contains(err.Error(), "invalid file type") {
 			return nil, err // Return validation error
 		}
 		return nil, errors.New("failed to upload to secure storage")
 	}
 
-	// 3. Save new doc
+	// 3. Atomically swap superseded DB rows for the new doc (and selected
+	// business proof). If DB save fails, clean up the new Cloudinary asset.
 	doc := &models.VerificationDocument{
 		VerificationRecordID: record.ID,
 		DocumentType:         docType,
 		FileURL:              fileURL,
 		PublicID:             publicID,
+		ContentType:          contentType,
 	}
 
-	if err := s.verificationRecordsRepo.CreateDocument(doc); err != nil {
+	selectedBusinessDoc := ""
+	if isBusinessProof {
+		selectedBusinessDoc = docType
+	}
+	if err := s.verificationRecordsRepo.ReplaceDocument(doc, removeDocTypes, selectedBusinessDoc); err != nil {
+		if publicID != "" {
+			_ = cloudinaryDeleteFunc(publicID, "image")
+		}
 		return nil, err
 	}
-	if record.Type == models.VerificationBusiness {
-		switch docType {
-		case models.DocTypeGSTCert, models.DocTypePANCard, models.DocTypeIncCert, models.DocTypeBizReg:
-			record.SelectedBusinessDoc = docType
-			if err := s.verificationRecordsRepo.UpdateVerificationRecord(record); err != nil {
-				return nil, err
-			}
+	if isBusinessProof {
+		record.SelectedBusinessDoc = docType
+	}
+
+	// 4. Best-effort cleanup of replaced Cloudinary assets after DB persistence.
+	for _, old := range docsToRemove {
+		oldPublicID := old.PublicID
+		if oldPublicID == "" {
+			oldPublicID = cloudinary.ExtractCloudinaryPublicID(old.FileURL)
+		}
+		if oldPublicID != "" && oldPublicID != publicID {
+			_ = cloudinaryDeleteFunc(oldPublicID, "image")
 		}
 	}
 
@@ -639,12 +726,12 @@ func (s *VerificationService) submitVerificationRateLimited(
 		return apperrors.ErrInvalidState
 	}
 
-	limits := kycrepo.RateLimits{
-		UserHourly: 3, UserDaily: 10,
-		IPHourly: 10, IPDaily: 30,
-	}
+	limits := limitsForKYCAction(models.AttemptActionSubmit)
 	requestID := uuid.NewString()
-	ipHash := s.ipResolver.Hash(clientIP, s.ipPepper)
+	ipHash := ""
+	if clientIP.IsValid() {
+		ipHash = s.ipResolver.Hash(clientIP, s.ipPepper)
+	}
 	uaHash := sha256Hex(userAgent)
 
 	var (
@@ -666,11 +753,20 @@ func (s *VerificationService) submitVerificationRateLimited(
 			return err
 		}
 
-		// State transition in the SAME transaction: a concurrent submit that
-		// already flipped the record blocks here and rolls back its reserve.
-		if err := tx.Where("user_id = ? AND status IN ?", userUUID,
-			[]string{string(models.VerificationDraft), string(models.VerificationPending), string(models.VerificationRejected)}).
-			Order("created_at DESC").First(&record).Error; err != nil {
+		// State transition in the SAME transaction: row-lock on Postgres so
+		// two concurrent submits cannot both observe draft/rejected and publish
+		// duplicate ML jobs.
+		query := tx.Where("user_id = ? AND status IN ?", userUUID,
+			[]string{
+				string(models.VerificationDraft),
+				string(models.VerificationPending),
+				string(models.VerificationApproved),
+				string(models.VerificationRejected),
+			}).Order("created_at DESC")
+		if tx.Dialector.Name() == "postgres" {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := query.First(&record).Error; err != nil {
 			return err
 		}
 		if record.Status != models.VerificationDraft && record.Status != models.VerificationRejected {
@@ -685,7 +781,16 @@ func (s *VerificationService) submitVerificationRateLimited(
 		}
 
 		applySubmitTransition(&record, time.Now())
-		return tx.Save(&record).Error
+		res := tx.Model(&models.VerificationRecord{}).
+			Where("id = ? AND status IN ?", record.ID, []string{string(models.VerificationDraft), string(models.VerificationRejected)}).
+			Updates(&record)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return apperrors.ErrAlreadySubmitted
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -852,10 +957,19 @@ func (s *VerificationService) queueMLJob(record *models.VerificationRecord, docs
 			return apperrors.ErrMLQueueFailed
 		}
 	}
+	businessPAN := ""
+	if record.BusinessPANEnc != "" {
+		var err error
+		businessPAN, err = utils.DecryptSecret(record.BusinessPANEnc)
+		if err != nil {
+			log.Printf("KYC business PAN decrypt failed (verification_id=%s): %v", record.ID, err)
+			return apperrors.ErrMLQueueFailed
+		}
+	}
 	job := kycMLJob{
 		JobID: record.MLJobID, VerificationID: record.ID.String(), UserID: record.UserID.String(),
 		Type: string(record.Type), Documents: make([]kycMLJobDocument, 0, len(docs)),
-		BusinessInfo:        kycMLBusinessInfo{GSTIN: record.GSTNumber, PAN: record.BusinessPANHash, RegNo: record.RegistrationNumber},
+		BusinessInfo:        kycMLBusinessInfo{GSTIN: record.GSTNumber, PAN: businessPAN, RegNo: record.RegistrationNumber},
 		BankDetails:         kycMLBankDetails{IFSC: record.IFSCCode, AccountNumber: accountNumber},
 		SelectedBusinessDoc: record.SelectedBusinessDoc,
 	}
@@ -976,7 +1090,7 @@ func (s *VerificationService) AdminGetQueue(limit, offset int) ([]kycdto.AdminVe
 		return nil, 0, err
 	}
 
-	var items []kycdto.AdminVerificationItem
+	items := make([]kycdto.AdminVerificationItem, 0, len(records))
 	for _, r := range records {
 		item := kycdto.AdminVerificationItem{
 			ID:          r.ID.String(),
@@ -1060,13 +1174,13 @@ func (s *VerificationService) AdminGetDetail(id string) (*models.VerificationRec
 // The approve side effects (dedup hash, +points, activation) run inside that
 // same transaction — bulk approve is the primary production approve path, so
 // skipping them would defeat the duplicate-Aadhaar/PAN guard entirely.
-func (s *VerificationService) AdminBulkApprove(ids []string, adminID string) error {
+func (s *VerificationService) AdminBulkApprove(ids []string, adminID string) (int, error) {
 	adminUUID, err := uuid.Parse(adminID)
 	if err != nil {
-		return fmt.Errorf("%w: invalid admin ID", apperrors.ErrInvalidAdminAction)
+		return 0, fmt.Errorf("%w: invalid admin ID", apperrors.ErrInvalidAdminAction)
 	}
 	if len(ids) == 0 {
-		return fmt.Errorf("%w: no verification IDs provided", apperrors.ErrInvalidAdminAction)
+		return 0, fmt.Errorf("%w: no verification IDs provided", apperrors.ErrInvalidAdminAction)
 	}
 	return s.verificationRecordsRepo.BulkApprove(ids, adminUUID, s.approveVerificationSideEffectsTx)
 }
@@ -1085,7 +1199,7 @@ func (s *VerificationService) AdminManualAction(id string, action string, adminI
 	case "approve":
 		normalizedAction = "approve"
 	case "reject":
-		if reason == "" {
+		if strings.TrimSpace(reason) == "" {
 			return fmt.Errorf("%w: rejection reason is required", apperrors.ErrInvalidAdminAction)
 		}
 		normalizedAction = "reject"
@@ -1093,26 +1207,16 @@ func (s *VerificationService) AdminManualAction(id string, action string, adminI
 		return fmt.Errorf("%w: %q (must be approve or reject)", apperrors.ErrInvalidAdminAction, action)
 	}
 
-	record, err := s.verificationRecordsRepo.GetVerificationByID(id)
-	if err != nil {
+	if _, err := s.verificationRecordsRepo.GetVerificationByID(id); err != nil {
 		return errors.New("verification record not found")
 	}
 
-	if err := s.verificationRecordsRepo.MarkManualAction(id, normalizedAction, adminUUID, reason); err != nil {
-		return err
-	}
-
-	// Approve side effects, shared with the 24h auto-approver cron (Phase E).
+	var hook func(tx *gorm.DB, rec *models.VerificationRecord) error
 	if normalizedAction == "approve" {
-		if err := s.approveVerificationSideEffects(record); err != nil {
-			// The record is already approved in the DB; surface the partial
-			// failure so it isn't lost, it also lands in the audit trail.
-			log.Printf("[Verification] approve side effects failed (record %s, admin %s): %v", record.ID, adminID, err)
-			return err
-		}
+		hook = s.approveVerificationSideEffectsTx
 	}
 
-	return nil
+	return s.verificationRecordsRepo.MarkManualActionWithHook(id, normalizedAction, adminUUID, reason, hook)
 }
 
 // approveVerificationSideEffects contains everything that must happen when a
@@ -1246,6 +1350,15 @@ func (s *VerificationService) AdminEscalateToManual(id string, adminID string, r
 // mapping (the queue queries preload only the User, not documents).
 func (s *VerificationService) GetRecordDocuments(recordID string) ([]models.VerificationDocument, error) {
 	return s.verificationRecordsRepo.GetDocuments(recordID)
+}
+
+// GetDocumentsForRecords bulk-loads documents for a queue page in one query.
+func (s *VerificationService) GetDocumentsForRecords(records []models.VerificationRecord) (map[string][]models.VerificationDocument, error) {
+	ids := make([]uuid.UUID, 0, len(records))
+	for i := range records {
+		ids = append(ids, records[i].ID)
+	}
+	return s.verificationRecordsRepo.GetDocumentsByRecordIDs(ids)
 }
 
 // =====================================================

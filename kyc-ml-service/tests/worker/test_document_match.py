@@ -10,12 +10,10 @@ import json
 import pytest
 
 from app.validators.document_match import (
-    business_docs_detail,
     compare_business_documents,
     compare_documents,
     compare_dob,
     fuzzy_name_match,
-    gstin_pan_number,
 )
 
 UPLOADED_AADHAAR = "234567890124"
@@ -448,35 +446,89 @@ def _phase_g_ocr(**overrides):
 
 def test_phase_g_all_three_matches_approve():
     assert compare_business_documents(_phase_g_payload(), _phase_g_ocr()) == {
-        "decision": "approve", "score": 100, "reason": "business_and_bank_verified"
+        "decision": "approve",
+        "score": 100,
+        "reason": "business_and_bank_verified",
+        "signals": [
+            "identifier_match",
+            "ifsc_match",
+            "account_last4_match",
+        ],
     }
 
 
-@pytest.mark.parametrize("field", ["extracted_biz_num", "cheque_ifsc", "cheque_acc_last4"])
-def test_phase_g_any_mismatch_routes_manual(field):
-    ocr = _phase_g_ocr(**{field: "wrong"})
+@pytest.mark.parametrize(
+    ("field", "bad_value", "bad_signal"),
+    [
+        ("extracted_biz_num", "27ZZZZZ9999Z1Z3", "identifier_mismatch"),
+        ("cheque_ifsc", "HDFC0009999", "ifsc_mismatch"),
+        ("cheque_acc_last4", "5678", "account_last4_mismatch"),
+    ],
+)
+def test_phase_g_any_mismatch_routes_manual(field, bad_value, bad_signal):
+    ocr = _phase_g_ocr(**{field: bad_value})
     result = compare_business_documents(_phase_g_payload(), ocr)
-    assert result == {"decision": "manual", "score": 0, "reason": "mismatch"}
+    assert result["decision"] == "manual"
+    assert result["score"] == 0
+    assert result["reason"] == "mismatch"
+    assert bad_signal in result["signals"]
 
 
 def test_phase_g_requires_selected_document_identifier():
     payload = _phase_g_payload(selected_business_doc="pan_card")
-    assert compare_business_documents(payload, _phase_g_ocr()) == {
-        "decision": "manual", "score": 0, "reason": "mismatch"
-    }
+    result = compare_business_documents(payload, _phase_g_ocr())
+    assert result["decision"] == "manual"
+    assert "identifier_unavailable" in result["signals"]
 
 
 def test_phase_g_requires_bank_values_and_ocr_error_blocks_approval():
     payload = _phase_g_payload(bank_details={"ifsc": "", "account_number": ""})
     assert compare_business_documents(payload, _phase_g_ocr(error="ocr_failed")) == {
-        "decision": "manual", "score": 0, "reason": "mismatch"
+        "decision": "manual",
+        "score": 0,
+        "reason": "mismatch",
+        "signals": ["ocr_error"],
     }
 
 
 def test_phase_g_never_matches_empty_values():
-    assert compare_business_documents({}, {}) == {
-        "decision": "manual", "score": 0, "reason": "mismatch"
-    }
+    result = compare_business_documents({}, {})
+    assert result["decision"] == "manual"
+    assert result["score"] == 0
+    assert result["reason"] == "mismatch"
+    assert result["signals"] == [
+        "identifier_type_unknown",
+        "ifsc_unavailable",
+        "account_last4_unavailable",
+    ]
+
+
+def test_phase_g_plaintext_pan_approves():
+    payload = _phase_g_payload(selected_business_doc="pan_card")
+    ocr = _phase_g_ocr(
+        primary_doc_type="pan_card",
+        extracted_biz_num=PAN,
+        cheque_ifsc=IFSC,
+        cheque_acc_last4="1234",
+    )
+    result = compare_business_documents(payload, ocr)
+    assert result["decision"] == "approve"
+    assert result["score"] == 100
+
+
+def test_phase_g_sha256_hashed_pan_never_approves():
+    import hashlib
+
+    hashed = hashlib.sha256(PAN.encode()).hexdigest()
+    payload = _phase_g_payload(
+        selected_business_doc="pan_card",
+        business_info={"gstin": GSTIN, "pan": hashed, "reg_no": ""},
+    )
+    ocr = _phase_g_ocr(primary_doc_type="pan_card", extracted_biz_num=PAN)
+    result = compare_business_documents(payload, ocr)
+    assert result["decision"] == "manual"
+    assert result["score"] == 0
+    assert "identifier_hashed" in result["signals"]
 
 
 def test_phase_g_result_is_json_serializable():

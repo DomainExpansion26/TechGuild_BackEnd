@@ -34,7 +34,12 @@ type VerificationRecordsRepository interface {
 	// Documents (User Flow)
 	CreateDocument(document *models.VerificationDocument) error
 	GetDocuments(recordID string) ([]models.VerificationDocument, error)
+	GetDocumentsByRecordIDs(recordIDs []uuid.UUID) (map[string][]models.VerificationDocument, error)
 	DeleteDocumentByType(recordID string, docType string) error // NAYA: Re-upload ke time purana delete karne ke liye
+	// ReplaceDocument atomically removes superseded document types (same type
+	// or other business proofs), inserts the new document, and updates
+	// selected_business_doc when non-empty.
+	ReplaceDocument(document *models.VerificationDocument, deleteDocTypes []string, selectedBusinessDoc string) error
 
 	// Admin Flow
 	GetPendingVerifications(limit, offset int) ([]models.VerificationRecord, int64, error)
@@ -49,9 +54,12 @@ type VerificationRecordsRepository interface {
 	// BulkApprove approves many records atomically. afterApprove, when set, runs
 	// inside the same transaction for every approved record (dedup registration,
 	// bonus points, account activation) so the side effects commit or roll back
-	// with the status flip. A nil hook is a status-only approve.
-	BulkApprove(verificationIDs []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error
+	// with the status flip. A nil hook is a status-only approve. Returns the
+	// number of records actually transitioned to approved (non-pending/no-op
+	// IDs excluded).
+	BulkApprove(verificationIDs []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) (int, error)
 	MarkManualAction(verificationID string, action string, adminID uuid.UUID, reason string) error
+	MarkManualActionWithHook(verificationID string, action string, adminID uuid.UUID, reason string, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error
 	RequestManualReview(verificationID string, adminID uuid.UUID, reason string) error
 
 	// Stale-Pending Escalation (Phase E: Cron)
@@ -154,11 +162,54 @@ func (r *verificationRecordsRepository) GetDocuments(recordID string) ([]models.
 	return documents, err
 }
 
+// GetDocumentsByRecordIDs batches document loading for admin queue pages so a
+// page of N records costs one query instead of N+1.
+func (r *verificationRecordsRepository) GetDocumentsByRecordIDs(recordIDs []uuid.UUID) (map[string][]models.VerificationDocument, error) {
+	grouped := make(map[string][]models.VerificationDocument, len(recordIDs))
+	if len(recordIDs) == 0 {
+		return grouped, nil
+	}
+	var documents []models.VerificationDocument
+	if err := postgres.DB.Where("verification_record_id IN ?", recordIDs).Find(&documents).Error; err != nil {
+		return nil, err
+	}
+	for _, doc := range documents {
+		key := doc.VerificationRecordID.String()
+		grouped[key] = append(grouped[key], doc)
+	}
+	return grouped, nil
+}
+
 // DeleteDocumentByType (Useful when user re-uploads a file)
 func (r *verificationRecordsRepository) DeleteDocumentByType(recordID string, docType string) error {
 	return postgres.DB.
 		Where("verification_record_id = ? AND document_type = ?", recordID, docType).
 		Delete(&models.VerificationDocument{}).Error
+}
+
+// ReplaceDocument swaps superseded documents for the new one in a single
+// transaction so a failed insert never leaves the user with no document.
+func (r *verificationRecordsRepository) ReplaceDocument(document *models.VerificationDocument, deleteDocTypes []string, selectedBusinessDoc string) error {
+	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+		if len(deleteDocTypes) > 0 {
+			if err := tx.
+				Where("verification_record_id = ? AND document_type IN ?", document.VerificationRecordID, deleteDocTypes).
+				Delete(&models.VerificationDocument{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Create(document).Error; err != nil {
+			return err
+		}
+		if selectedBusinessDoc != "" {
+			if err := tx.Model(&models.VerificationRecord{}).
+				Where("id = ?", document.VerificationRecordID).
+				Update("selected_business_doc", selectedBusinessDoc).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ---------------- Admin Flow ----------------
@@ -298,7 +349,10 @@ func buildManualReviewOrder(sortBy, sortDir string) string {
 	if !ok {
 		return "submitted_at " + dir
 	}
-	return fmt.Sprintf("%s::numeric %s NULLS LAST", expr, dir)
+	return fmt.Sprintf(
+		"CASE WHEN %s ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (%s)::numeric END %s NULLS LAST",
+		expr, expr, dir,
+	)
 }
 
 // GetManualReviewQueue returns borderline-confidence records that need a human
@@ -343,22 +397,28 @@ func (r *verificationRecordsRepository) GetVerificationDetail(id string) (*model
 // trail for the 24-48h window) and per-record audit log entries. All-or-nothing.
 // afterApprove runs per record inside the same transaction, before the audit
 // entry, so approve side effects are atomic with the status flip.
-func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
+func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) (int, error) {
 	if len(verificationIDs) == 0 {
-		return errors.New("no verification IDs provided for bulk approve")
+		return 0, errors.New("no verification IDs provided for bulk approve")
 	}
 
+	seen := make(map[uuid.UUID]struct{}, len(verificationIDs))
 	ids := make([]uuid.UUID, 0, len(verificationIDs))
 	for _, raw := range verificationIDs {
 		id, err := uuid.Parse(raw)
 		if err != nil {
-			return fmt.Errorf("invalid verification ID %q: %w", raw, err)
+			return 0, fmt.Errorf("invalid verification ID %q: %w", raw, err)
 		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
 
 	now := time.Now()
-	return postgres.DB.Transaction(func(tx *gorm.DB) error {
+	approvedCount := 0
+	txErr := postgres.DB.Transaction(func(tx *gorm.DB) error {
 		var records []models.VerificationRecord
 		if err := tx.Preload("User").Where("id IN ?", ids).Find(&records).Error; err != nil {
 			return err
@@ -370,13 +430,18 @@ func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, ad
 			return fmt.Errorf("some verification records not found: requested %d, found %d", len(ids), len(records))
 		}
 
-		// KYC-101: only pending records may transition. Already-decided records
-		// are a no-op so a duplicate bulk approve cannot re-run side effects.
+		// KYC-101: only pending, ML-completed, auto_eligible records may
+		// transition via bulk approve. Non-pending or ineligible records are
+		// rejected explicitly unless already decided (no-op for idempotency).
 		pending := make([]models.VerificationRecord, 0, len(records))
 		for _, rec := range records {
-			if rec.Status == models.VerificationPending {
-				pending = append(pending, rec)
+			if rec.Status != models.VerificationPending {
+				continue
 			}
+			if rec.MLStatus != models.MLStatusCompleted || rec.ReviewPriority != models.ReviewPriorityAutoEligible {
+				return fmt.Errorf("verification record %s is not auto-eligible for bulk approve", rec.ID)
+			}
+			pending = append(pending, rec)
 		}
 		if len(pending) == 0 {
 			return nil
@@ -398,16 +463,18 @@ func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, ad
 
 		// State update: approved + marked as coming from the bulk flow. The
 		// status predicate makes a concurrent duplicate a no-op.
-		if err := tx.Model(&models.VerificationRecord{}).
+		result := tx.Model(&models.VerificationRecord{}).
 			Where("id IN ? AND status = ?", foundIDs, models.VerificationPending).
 			Updates(map[string]interface{}{
 				"status":           models.VerificationApproved,
 				"verified_at":      now,
 				"bulk_approved_at": now,
 				"review_priority":  models.ReviewPriorityAutoApproved,
-			}).Error; err != nil {
-			return err
+			})
+		if result.Error != nil {
+			return result.Error
 		}
+		approvedCount = int(result.RowsAffected)
 
 		// Upsert: rows may already exist from an earlier ADMIN_REVIEW_REQUESTED
 		// (verification_id is uniquely indexed).
@@ -450,11 +517,22 @@ func (r *verificationRecordsRepository) BulkApprove(verificationIDs []string, ad
 		}
 		return nil
 	})
+	if txErr != nil {
+		return 0, txErr
+	}
+	return approvedCount, nil
 }
 
 // MarkManualAction records a single approve/reject decision taken by an admin
 // from the manual review queue and logs it to the audit trail.
 func (r *verificationRecordsRepository) MarkManualAction(verificationID string, action string, adminID uuid.UUID, reason string) error {
+	return r.MarkManualActionWithHook(verificationID, action, adminID, reason, nil)
+}
+
+// MarkManualActionWithHook runs the optional afterApprove callback inside the
+// same DB transaction as the status flip so dedup claims, bonus points, and
+// account activation commit or roll back atomically.
+func (r *verificationRecordsRepository) MarkManualActionWithHook(verificationID string, action string, adminID uuid.UUID, reason string, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
 	vid, err := uuid.Parse(verificationID)
 	if err != nil {
 		return fmt.Errorf("invalid verification ID %q: %w", verificationID, err)
@@ -508,6 +586,16 @@ func (r *verificationRecordsRepository) MarkManualAction(verificationID string, 
 			return err
 		}
 
+		if status == models.VerificationApproved && afterApprove != nil {
+			var rec models.VerificationRecord
+			if err := tx.First(&rec, "id = ?", vid).Error; err != nil {
+				return err
+			}
+			if err := afterApprove(tx, &rec); err != nil {
+				return err
+			}
+		}
+
 		return tx.Create(&models.VerificationAuditLog{
 			VerificationID: vid,
 			UserID:         userID,
@@ -538,13 +626,20 @@ func (r *verificationRecordsRepository) RequestManualReview(verificationID strin
 		}
 
 		now := time.Now()
-		if err := tx.Model(&rec).Updates(map[string]interface{}{
-			"review_priority":           models.ReviewPriorityManual,
-			"bulk_review_requested_at":  nil,
-			"admin_review_requested_by": adminID,
-			"admin_review_requested_at": now,
-		}).Error; err != nil {
-			return err
+		res := tx.Model(&models.VerificationRecord{}).
+			Where("id = ? AND status = ? AND routing_state = ?", vid, models.VerificationPending, models.RoutingRouted).
+			Updates(map[string]interface{}{
+				"review_priority":           models.ReviewPriorityManual,
+				"routing_state":             models.RoutingRouted,
+				"bulk_review_requested_at":  nil,
+				"admin_review_requested_by": adminID,
+				"admin_review_requested_at": now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("verification record %s is not a routed pending record", vid)
 		}
 
 		// Insert only if not present — verification_id is uniquely indexed and

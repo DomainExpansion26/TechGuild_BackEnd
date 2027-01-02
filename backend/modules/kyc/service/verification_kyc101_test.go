@@ -101,10 +101,12 @@ func TestAdminBulkApprove_AwardsBonusPointsOnce(t *testing.T) {
 	db := setupKYC101TestDB(t)
 	user := seedKYC101User(t, db)
 	record := models.VerificationRecord{
-		UserID:     user.ID,
-		Type:       models.VerificationIndividual,
-		Status:     models.VerificationPending,
-		GovtIDHash: "hash-once",
+		UserID:         user.ID,
+		Type:           models.VerificationIndividual,
+		Status:         models.VerificationPending,
+		MLStatus:       models.MLStatusCompleted,
+		ReviewPriority: models.ReviewPriorityAutoEligible,
+		GovtIDHash:     "hash-once",
 	}
 	if err := db.Omit(clause.Associations).Create(&record).Error; err != nil {
 		t.Fatalf("seed pending record: %v", err)
@@ -113,11 +115,19 @@ func TestAdminBulkApprove_AwardsBonusPointsOnce(t *testing.T) {
 	svc := newTestVerificationService(t, kycrepo.NewVerificationRecordsRepository(), &mockUserRepo{}, nil)
 	adminID := uuid.NewString()
 
-	if err := svc.AdminBulkApprove([]string{record.ID.String()}, adminID); err != nil {
+	count, err := svc.AdminBulkApprove([]string{record.ID.String()}, adminID)
+	if err != nil {
 		t.Fatalf("first bulk approve returned an error: %v", err)
 	}
-	if err := svc.AdminBulkApprove([]string{record.ID.String()}, adminID); err != nil {
+	if count != 1 {
+		t.Fatalf("first bulk approve count = %d, want 1", count)
+	}
+	count, err = svc.AdminBulkApprove([]string{record.ID.String()}, adminID)
+	if err != nil {
 		t.Fatalf("duplicate bulk approve must be a no-op, got: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("duplicate bulk approve count = %d, want 0", count)
 	}
 
 	var got models.User

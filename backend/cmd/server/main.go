@@ -170,7 +170,7 @@ func main() {
 	// KYC-104: re-enqueue records whose Redis publish never confirmed (e.g.
 	// Redis was down at submit). Runs before the 24h stale-ML escalator so a
 	// retried record is processed instead of being sent to manual review.
-	kycjobs.StartMLQueueRecovery(context.Background(), verificationService)
+	kycjobs.StartMLQueueRecovery(signalCtx, verificationService)
 
 	// --------------------------------------------------
 	// Quest Milestone flow
@@ -188,7 +188,7 @@ func main() {
 	walletjobs.StartPayoutReconciliationJob(paymentProvider, cfg.ReconciliationIntervalSeconds)
 
 	// KYC stale-pending escalator cron (manual review only; never auto-approves)
-	kycjobs.StartStalePendingEscalator(verificationService)
+	kycjobs.StartStalePendingEscalator(signalCtx, verificationService)
 
 	// KYC document retention cron (DPDP Act): deletes document images for
 	// approved/rejected records after KYCDocRetentionDays. Pending and

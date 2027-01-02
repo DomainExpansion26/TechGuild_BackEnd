@@ -388,18 +388,8 @@ def same_document_id(left: Any, right: Any) -> bool:
     return bool(key_left) and key_left == key_right
 
 
-def gstin_pan_number(gstin: Any) -> str | None:
-    """The PAN embedded in a GSTIN: characters 3-12 (1-based), i.e. [2:12].
-
-    The GSTIN carries the holder's PAN in those ten positions, so comparing it
-    against the PAN card number detects a GST certificate that belongs to
-    somebody else. An extraction that does not satisfy [A-Z]{5}[0-9]{4}[A-Z]
-    returns None (a failed check, never an approval).
-    """
-    value = normalise_gstin(gstin)
-    if value is None:
-        return None
-    return normalise_pan(value[2:12])
+def _is_sha256_hex(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
 
 
 # Which uploaded/bank field carries the identifier of each selectable business
@@ -412,6 +402,7 @@ _GSTIN_FORM_KEYS = ("gstin", "gst_number", "gstin_number", "gst_no")
 _REGISTRATION_FORM_KEYS = (
     "registration_number",
     "registration_no",
+    "reg_no",
     "company_registration_number",
     "business_registration_number",
     "cin",
@@ -422,7 +413,14 @@ _ACCOUNT_FORM_KEYS = ("account_number", "account_no", "bank_account_number", "ac
 
 # The form values may sit at the root of the uploaded dict or inside one of the
 # nested objects the Go producer uses for the business/bank section.
-_NESTED_UPLOADED_KEYS = ("business", "business_details", "bank_details", "bank", "kyc")
+_NESTED_UPLOADED_KEYS = (
+    "business",
+    "business_info",
+    "business_details",
+    "bank_details",
+    "bank",
+    "kyc",
+)
 
 # Selected document type -> (form field names, normaliser).
 _IDENTIFIER_SPECS: dict[str, tuple[tuple[str, ...], Any]] = {
@@ -484,7 +482,12 @@ def _identifier_matches(ocr: dict, sources: list[dict], signals: list[str]) -> b
         return False
 
     form_keys, normalise = spec
-    uploaded_id = normalise(_first_uploaded_value(sources, form_keys))
+    uploaded_raw = _first_uploaded_value(sources, form_keys)
+    # Defense in depth: never compare a SHA-256 hash against plaintext OCR output.
+    if _is_sha256_hex(uploaded_raw.strip()):
+        signals.append("identifier_hashed")
+        return False
+    uploaded_id = normalise(uploaded_raw)
     document_id = normalise(ocr.get("extracted_biz_num"))
     if not uploaded_id or not document_id:
         signals.append("identifier_unavailable")
@@ -524,62 +527,32 @@ def _account_matches(ocr: dict, sources: list[dict], signals: list[str]) -> bool
     return False
 
 
-def business_docs_detail(business: dict, uploaded: dict) -> dict:
-    """Compatibility detail view for older callers; Phase G uses the compact verdict."""
-    return {
-        "pan_number": business.get("pan_number") if isinstance(business, dict) else None,
-        "pan_source": "selected_document",
-        "gstin": business.get("gstin") if isinstance(business, dict) else None,
-        "gstin_pan": gstin_pan_number(business.get("gstin")) if isinstance(business, dict) else None,
-        "cheque_ifsc": business.get("cheque_ifsc") if isinstance(business, dict) else None,
-        "pan_matches_uploaded": None,
-        "pan_matches_gstin": None,
-        "ifsc_matches_uploaded": None,
-        "pan_matches_cheque": None,
-        "error": business.get("error") if isinstance(business, dict) else None,
-    }
+def compare_business_documents(job_payload: dict, ocr_result: dict) -> dict:
+    """Phase G: compare the selected business document and cancelled cheque.
 
-
-def compare_business_documents(job_payload: dict, ocr_result: dict, *legacy_args: Any) -> dict:
-    # Older Phase E callers passed (uploaded, bank, ocr, config). Keep the
-    # entrypoint tolerant while all new production calls use the Phase G pair.
-    if legacy_args:
-        legacy_ocr = ocr_result if isinstance(ocr_result, dict) else {}
-        legacy_uploaded = job_payload if isinstance(job_payload, dict) else {}
-        legacy_business = legacy_args[0] if isinstance(legacy_args[0], dict) else {}
-        job_payload = {
-            "selected_business_doc": "gst_certificate",
-            "business_info": {"gstin": legacy_business.get("gstin"), "pan": legacy_uploaded.get("pan_number")},
-            "bank_details": {"ifsc": legacy_uploaded.get("ifsc_code"), "account_number": "0000"},
-        }
-        ocr_result = {"extracted_biz_num": legacy_business.get("gstin"), "cheque_ifsc": legacy_business.get("cheque_ifsc"), "cheque_acc_last4": "0000", "error": legacy_business.get("error")}
-        if legacy_business.get("error"):
-            ocr_result["error"] = legacy_business["error"]
-
-    """Phase G: compare the selected business document and cancelled cheque."""
+    Both sides are normalised with the same identifier/IFSC/account-tail
+    validators. Returns the frozen four-key result shape; every failed check
+    contributes a signal so an operator can see why the record was held.
+    """
     payload = job_payload if isinstance(job_payload, dict) else {}
     ocr = ocr_result if isinstance(ocr_result, dict) else {}
-    business = payload.get("business_info") if isinstance(payload.get("business_info"), dict) else {}
-    bank = payload.get("bank_details") if isinstance(payload.get("bank_details"), dict) else {}
-    selected = str(payload.get("selected_business_doc") or "").strip().lower()
-    form_id = {
-        "gst_certificate": business.get("gstin"),
-        "pan_card": business.get("pan"),
-        "incorporation_certificate": business.get("reg_no"),
-        "business_registration": business.get("reg_no"),
-    }.get(selected)
-    extracted = ocr.get("extracted_biz_num")
-    cheque_ifsc = ocr.get("cheque_ifsc")
-    cheque_last4 = ocr.get("cheque_acc_last4") or ocr.get("cheque_acc_no")
-    account = bank.get("account_number")
-    ok = (
-        not ocr.get("error")
-        and selected in {"gst_certificate", "pan_card", "incorporation_certificate", "business_registration"}
-        and same_document_id(form_id, extracted)
-        and same_document_id(bank.get("ifsc"), cheque_ifsc)
-        and _digit_last4(account) is not None
-        and _digit_last4(account) == _digit_last4(cheque_last4)
-    )
-    if ok:
-        return {"decision": "approve", "score": 100, "reason": "business_and_bank_verified"}
-    return {"decision": "manual", "score": 0, "reason": "mismatch"}
+    if ocr.get("error"):
+        return _result("manual", 0, "mismatch", ["ocr_error"])
+
+    sources = _uploaded_business_sources(payload)
+    selected = str(
+        _first_uploaded_value(sources, ("selected_business_doc",))
+    ).strip().lower()
+    ocr_for_check = dict(ocr)
+    if not ocr_for_check.get("primary_doc_type"):
+        ocr_for_check["primary_doc_type"] = selected
+    if not ocr_for_check.get("cheque_acc_no"):
+        ocr_for_check["cheque_acc_no"] = ocr.get("cheque_acc_last4")
+
+    signals: list[str] = []
+    identifier_ok = _identifier_matches(ocr_for_check, sources, signals)
+    ifsc_ok = _ifsc_matches(ocr_for_check, sources, signals)
+    account_ok = _account_matches(ocr_for_check, sources, signals)
+    if identifier_ok and ifsc_ok and account_ok:
+        return _result("approve", 100, "business_and_bank_verified", signals)
+    return _result("manual", 0, "mismatch", signals)

@@ -73,6 +73,26 @@ func NewAttemptsRepository() AttemptsRepository {
 	return &attemptsRepository{}
 }
 
+// subjectTypesForAction maps an action to its (user, ip) counter bucket names.
+// Values stay within kyc_attempt_counters.subject_type VARCHAR(8). Submit keeps
+// the original "user"/"ip" keys for backward compatibility with existing rows
+// and tests; uploads and draft edits get isolated buckets so normal KYC
+// onboarding never exhausts submit quota.
+func subjectTypesForAction(action models.VerificationAttemptAction) (userType, ipType string, groupActions []string) {
+	switch action {
+	case models.AttemptActionUpload:
+		return "u_upl", "i_upl", []string{string(models.AttemptActionUpload)}
+	case models.AttemptActionUpdateIndividual, models.AttemptActionUpdateBusiness, models.AttemptActionUpdateBank:
+		return "u_drf", "i_drf", []string{
+			string(models.AttemptActionUpdateIndividual),
+			string(models.AttemptActionUpdateBusiness),
+			string(models.AttemptActionUpdateBank),
+		}
+	default:
+		return "user", "ip", []string{string(models.AttemptActionSubmit)}
+	}
+}
+
 type attemptCheck struct {
 	subjectType  string
 	subjectHash  string
@@ -81,6 +101,7 @@ type attemptCheck struct {
 	windowDur    time.Duration
 	subjectCol   string
 	subjectValue any
+	groupActions []string
 	scope        string
 	limit        int
 }
@@ -94,37 +115,42 @@ func (r *attemptsRepository) ReserveAttempt(ctx context.Context, tx *gorm.DB, re
 	hourStart := now.Truncate(time.Hour)
 	dayStart := now.Truncate(24 * time.Hour)
 	userHash := req.UserID.String()
+	userSubjectType, ipSubjectType, groupActions := subjectTypesForAction(req.Action)
 
 	// User checks first so a user hitting their own limit gets a user-scoped
 	// error rather than an ip-scoped one.
 	checks := []attemptCheck{
 		{
-			subjectType: "user", subjectHash: userHash,
+			subjectType: userSubjectType, subjectHash: userHash,
 			windowKind: "hour", windowStart: hourStart, windowDur: time.Hour,
 			subjectCol: "user_id", subjectValue: req.UserID,
-			scope: "user_hourly", limit: req.Limits.UserHourly,
+			groupActions: groupActions,
+			scope:        "user_hourly", limit: req.Limits.UserHourly,
 		},
 		{
-			subjectType: "user", subjectHash: userHash,
+			subjectType: userSubjectType, subjectHash: userHash,
 			windowKind: "day", windowStart: dayStart, windowDur: 24 * time.Hour,
 			subjectCol: "user_id", subjectValue: req.UserID,
-			scope: "user_daily", limit: req.Limits.UserDaily,
+			groupActions: groupActions,
+			scope:        "user_daily", limit: req.Limits.UserDaily,
 		},
 	}
 
 	if req.IPHash != "" {
 		checks = append(checks,
 			attemptCheck{
-				subjectType: "ip", subjectHash: req.IPHash,
+				subjectType: ipSubjectType, subjectHash: req.IPHash,
 				windowKind: "hour", windowStart: hourStart, windowDur: time.Hour,
 				subjectCol: "ip_hash", subjectValue: req.IPHash,
-				scope: "ip_hourly", limit: req.Limits.IPHourly,
+				groupActions: groupActions,
+				scope:        "ip_hourly", limit: req.Limits.IPHourly,
 			},
 			attemptCheck{
-				subjectType: "ip", subjectHash: req.IPHash,
+				subjectType: ipSubjectType, subjectHash: req.IPHash,
 				windowKind: "day", windowStart: dayStart, windowDur: 24 * time.Hour,
 				subjectCol: "ip_hash", subjectValue: req.IPHash,
-				scope: "ip_daily", limit: req.Limits.IPDaily,
+				groupActions: groupActions,
+				scope:        "ip_daily", limit: req.Limits.IPDaily,
 			},
 		)
 	}
@@ -177,10 +203,10 @@ func (r *attemptsRepository) retryAfter(tx *gorm.DB, check attemptCheck) time.Du
 	}
 	tx.WithContext(context.Background()).Raw(
 		`SELECT created_at FROM verification_attempts
-		  WHERE outcome = ? AND `+check.subjectCol+` = ? AND created_at >= ?
+		  WHERE outcome = ? AND action IN ? AND `+check.subjectCol+` = ? AND created_at >= ?
 		  ORDER BY created_at ASC
 		  LIMIT 1`,
-		string(models.AttemptOutcomeAllowed), check.subjectValue, check.windowStart,
+		string(models.AttemptOutcomeAllowed), check.groupActions, check.subjectValue, check.windowStart,
 	).Scan(&oldest)
 
 	if oldest.CreatedAt.IsZero() {
@@ -219,17 +245,18 @@ func (r *attemptsRepository) MarkFailed(ctx context.Context, requestID string) e
 		}
 
 		created := attempt.CreatedAt.UTC()
-		if err := r.releaseCounter(tx, "user", attempt.UserID.String(), "hour", created.Truncate(time.Hour)); err != nil {
+		userSubjectType, ipSubjectType, _ := subjectTypesForAction(attempt.Action)
+		if err := r.releaseCounter(tx, userSubjectType, attempt.UserID.String(), "hour", created.Truncate(time.Hour)); err != nil {
 			return err
 		}
-		if err := r.releaseCounter(tx, "user", attempt.UserID.String(), "day", created.Truncate(24*time.Hour)); err != nil {
+		if err := r.releaseCounter(tx, userSubjectType, attempt.UserID.String(), "day", created.Truncate(24*time.Hour)); err != nil {
 			return err
 		}
 		if attempt.IPHash != "" {
-			if err := r.releaseCounter(tx, "ip", attempt.IPHash, "hour", created.Truncate(time.Hour)); err != nil {
+			if err := r.releaseCounter(tx, ipSubjectType, attempt.IPHash, "hour", created.Truncate(time.Hour)); err != nil {
 				return err
 			}
-			if err := r.releaseCounter(tx, "ip", attempt.IPHash, "day", created.Truncate(24*time.Hour)); err != nil {
+			if err := r.releaseCounter(tx, ipSubjectType, attempt.IPHash, "day", created.Truncate(24*time.Hour)); err != nil {
 				return err
 			}
 		}

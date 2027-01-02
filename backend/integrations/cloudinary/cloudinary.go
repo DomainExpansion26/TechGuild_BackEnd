@@ -159,14 +159,24 @@ func UploadJSONToCloudinary(data []byte, filename string) (string, error) {
 }
 
 // UploadVerificationDocument uploads verification documents
-// (Aadhaar, PAN, GST, Selfie, etc.) to Cloudinary. It returns the secure URL
-// and the Cloudinary public id, which is needed to delete or replace the asset
-// on re-upload.
-func UploadVerificationDocument(file multipart.File, filename string) (string, string, error) {
+// (Aadhaar, PAN, GST, Selfie, etc.) to Cloudinary. It returns the secure URL,
+// the Cloudinary public id (needed to delete or replace the asset on re-upload)
+// and the detected MIME type persisted as VerificationDocument.ContentType.
+func UploadVerificationDocument(file multipart.File, filename string) (string, string, string, error) {
+	mtype, err := detectMIME(file)
+	if err != nil {
+		return "", "", "", err
+	}
+	switch mtype {
+	case "image/jpeg", "image/png", "image/webp", "application/pdf":
+		// allowed
+	default:
+		return "", "", "", fmt.Errorf("%w: unsupported verification document type %q", apperrors.ErrInvalidFileType, mtype)
+	}
 
 	cld, err := getCloudinaryClient()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	// ctx := context.Background()
@@ -179,10 +189,10 @@ func UploadVerificationDocument(file multipart.File, filename string) (string, s
 	})
 
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
-	return resp.SecureURL, resp.PublicID, nil
+	return resp.SecureURL, resp.PublicID, mtype, nil
 }
 
 // UploadDeliverableToCloudinary uploads a solo-freelancer deliverable (xlsx,
