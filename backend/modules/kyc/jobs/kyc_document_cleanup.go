@@ -120,6 +120,7 @@ func runKYCDocumentCleanup(retentionDays int) error {
 			break
 		}
 
+		batchCleaned := 0
 		for _, doc := range docs {
 			// Prefer the stored public_id; fall back to parsing the URL,
 			// because older rows frequently have an empty public_id.
@@ -159,13 +160,15 @@ func runKYCDocumentCleanup(retentionDays int) error {
 				totalDeleted++
 			}
 			totalCleaned++
+			batchCleaned++
 		}
 
 		log.Printf("[KYC Doc Cleanup] batch: cloud_deleted=%d db_cleaned=%d (continuing)",
 			totalDeleted, totalCleaned)
 
-		// Defensive: a partial batch means we have drained the result set.
-		if len(docs) < kycDocCleanupBatch {
+		// Stop if a full batch made zero DB progress to avoid an infinite loop
+		// during a DB outage or permission failure.
+		if batchCleaned == 0 || len(docs) < kycDocCleanupBatch {
 			break
 		}
 	}

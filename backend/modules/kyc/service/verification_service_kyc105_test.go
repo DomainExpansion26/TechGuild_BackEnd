@@ -1,7 +1,9 @@
 package service
 
 import (
+	"errors"
 	"mime/multipart"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -22,6 +24,7 @@ type mockKYC105Repo struct {
 	existingDocs   []models.VerificationDocument
 	created        *models.VerificationDocument
 	deletedDocType string
+	replaceErr     error
 }
 
 func (m *mockKYC105Repo) GetActiveVerificationByUser(string) (*models.VerificationRecord, error) {
@@ -32,22 +35,18 @@ func (m *mockKYC105Repo) GetDocuments(string) ([]models.VerificationDocument, er
 	return m.existingDocs, nil
 }
 
-func (m *mockKYC105Repo) CreateDocument(doc *models.VerificationDocument) error {
+func (m *mockKYC105Repo) ReplaceDocument(doc *models.VerificationDocument, deleteDocTypes []string, selectedBusinessDoc string) error {
 	m.created = doc
-	return nil
-}
-
-func (m *mockKYC105Repo) DeleteDocumentByType(recordID, docType string) error {
-	m.deletedDocType = docType
-	return nil
+	m.deletedDocType = strings.Join(deleteDocTypes, ",")
+	return m.replaceErr
 }
 
 func (m *mockKYC105Repo) UpdateVerificationRecord(*models.VerificationRecord) error { return nil }
 
-// uploadStub returns a seam implementation returning fixed url/publicID.
-func uploadStub(url, publicID string) func(multipart.File, string) (string, string, error) {
-	return func(multipart.File, string) (string, string, error) {
-		return url, publicID, nil
+// uploadStub returns a seam implementation returning fixed url/publicID/mime.
+func uploadStub(url, publicID string) func(multipart.File, string) (string, string, string, error) {
+	return func(multipart.File, string) (string, string, string, error) {
+		return url, publicID, "image/jpeg", nil
 	}
 }
 
@@ -98,10 +97,13 @@ func TestUploadDocument_KYC105_PopulatesPublicID(t *testing.T) {
 	}
 
 	if repo.created == nil {
-		t.Fatal("CreateDocument was never called")
+		t.Fatal("ReplaceDocument was never called")
 	}
 	if repo.created.PublicID != wantPublicID {
 		t.Errorf("persisted PublicID = %q, want %q", repo.created.PublicID, wantPublicID)
+	}
+	if repo.created.ContentType != "image/jpeg" {
+		t.Errorf("persisted ContentType = %q, want image/jpeg", repo.created.ContentType)
 	}
 	// Regression: FileURL behaviour is unchanged.
 	if repo.created.FileURL != wantURL {
@@ -150,6 +152,9 @@ func TestUploadDocument_KYC105_ReuploadDeletesWithImageType(t *testing.T) {
 	if repo.created == nil || repo.created.PublicID != "verification_documents/new-aadhaar" {
 		t.Errorf("new document PublicID = %+v, want verification_documents/new-aadhaar", repo.created)
 	}
+	if repo.deletedDocType != models.DocTypeAadhaar {
+		t.Errorf("replaced document types = %q, want %q", repo.deletedDocType, models.DocTypeAadhaar)
+	}
 }
 
 func TestUploadDocument_KYC105_ReuploadFallsBackToURLPublicID(t *testing.T) {
@@ -184,5 +189,40 @@ func TestUploadDocument_KYC105_ReuploadFallsBackToURLPublicID(t *testing.T) {
 	}
 	if got.resourceType != "image" {
 		t.Errorf("deleted resource type = %q, want %q", got.resourceType, "image")
+	}
+}
+
+func TestUploadDocument_KYC105_ReplacementFailureDeletesUploadedAsset(t *testing.T) {
+	record := draftKYC105Record()
+	repo := &mockKYC105Repo{
+		record: record,
+		existingDocs: []models.VerificationDocument{{
+			VerificationRecordID: record.ID,
+			DocumentType:         models.DocTypeAadhaar,
+			PublicID:             "verification_documents/old-aadhaar",
+			FileURL:              "https://res.cloudinary.com/demo/image/upload/v1/verification_documents/old-aadhaar.jpg",
+		}},
+		replaceErr: errors.New("db transaction failed"),
+	}
+	svc := &VerificationService{verificationRecordsRepo: repo}
+	deleteCalls := stubKYC105Delete(t)
+	svc.uploadDocumentFn = uploadStub(
+		"https://res.cloudinary.com/demo/image/upload/v1/verification_documents/new-aadhaar.jpg",
+		"verification_documents/new-aadhaar",
+	)
+
+	if _, err := svc.UploadDocument(record.UserID.String(), models.DocTypeAadhaar, nil, "aadhaar.jpg"); err == nil {
+		t.Fatal("UploadDocument swallowed ReplaceDocument failure")
+	}
+
+	if len(*deleteCalls) != 1 {
+		t.Fatalf("expected one Cloudinary delete for the failed upload, got %d", len(*deleteCalls))
+	}
+	got := (*deleteCalls)[0]
+	if got.publicID != "verification_documents/new-aadhaar" {
+		t.Errorf("deleted public id = %q, want new upload", got.publicID)
+	}
+	if got.resourceType != "image" {
+		t.Errorf("deleted resource type = %q, want image", got.resourceType)
 	}
 }

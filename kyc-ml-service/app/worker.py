@@ -22,12 +22,15 @@ The FastAPI app in :mod:`main` starts the same worker in a background thread.
 
 from __future__ import annotations
 
+import http.client
+import importlib
 import json
 import logging
 import math
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 from contextlib import contextmanager
@@ -61,6 +64,10 @@ logger = logging.getLogger("kyc.worker")
 
 PAYLOAD_FIELD = "payload"
 
+# Delivery-attempt counters only need to outlive the retry window; the final
+# counter is kept briefly after ack/dead-letter so redelivered IDs stay bounded.
+_DELIVERY_ATTEMPT_TTL_SECONDS = 24 * 60 * 60
+
 # Review-priority values must match `models.VerificationReviewPriority` in the
 # Go backend.
 PRIORITY_AUTO_ELIGIBLE = "auto_eligible"
@@ -84,6 +91,7 @@ GOVT_DOC_TYPES = {
     "pan_card",
     "passport",
     "aadhaar",
+    "aadhaar_card",
     "driving_license",
 }
 SELFIE_DOC_TYPES = {"selfie", "live_selfie", "face"}
@@ -226,31 +234,69 @@ def build_redis_client() -> redis.Redis:
     return redis.Redis(**kwargs)
 
 
+_db_pool: Any = None
+_db_pool_url: str | None = None
+_db_pool_lock = threading.Lock()
+
+
+def _get_db_pool() -> Any:
+    """Return the process-wide psycopg2 connection pool (lazy, thread-safe)."""
+    global _db_pool, _db_pool_url
+    url = settings.database_url
+    if not url:
+        raise JobProcessingError("DATABASE_URL is not configured")
+    with _db_pool_lock:
+        if _db_pool is None or _db_pool_url != url:
+            pg_pool = importlib.import_module("psycopg2.pool")
+            _db_pool = pg_pool.ThreadedConnectionPool(
+                1,
+                settings.db_pool_max_connections,
+                dsn=url,
+                connect_timeout=settings.db_connect_timeout,
+                application_name="kyc-ml-worker",
+            )
+            _db_pool_url = url
+        return _db_pool
+
+
+def _reset_db_pool() -> None:
+    global _db_pool, _db_pool_url
+    with _db_pool_lock:
+        pool, _db_pool, _db_pool_url = _db_pool, None, None
+    close_all = getattr(pool, "closeall", None)
+    if callable(close_all):
+        try:
+            close_all()
+        except Exception:  # noqa: BLE001 - best effort reset
+            pass
+
+
 @contextmanager
 def db_connection() -> Iterator[Any]:
-    """Open a short-lived PostgreSQL connection with commit/rollback handling.
-
-    A connection per operation keeps the worker resilient to transient Neon /
-    network failures without maintaining a stale long-lived connection.
-    """
-    if not settings.database_url:
-        raise JobProcessingError("DATABASE_URL is not configured")
-
-    # The URI (including sslmode=require / channel_binding=require) is passed
-    # straight to libpq, which handles TLS natively for cloud Postgres.
-    conn = psycopg2.connect(
-        settings.database_url,
-        connect_timeout=settings.db_connect_timeout,
-        application_name="kyc-ml-worker",
-    )
+    """Borrow a pooled PostgreSQL connection with commit/rollback handling."""
+    pool = _get_db_pool()
+    try:
+        conn = pool.getconn()
+    except Exception:
+        _reset_db_pool()
+        raise
+    broken = False
     try:
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            broken = True
         raise
     finally:
-        conn.close()
+        try:
+            if getattr(conn, "closed", 0):
+                broken = True
+            pool.putconn(conn, close=broken)
+        except Exception:  # noqa: BLE001 - stale pool, rebuild next call
+            _reset_db_pool()
 
 
 def ping_database() -> bool:
@@ -312,6 +358,14 @@ def parse_job_payload(
     verification_id = str(data.get("verification_id") or "").strip()
     if not verification_id:
         raise JobPayloadError("job payload is missing verification_id")
+    try:
+        import uuid as _uuid
+
+        _uuid.UUID(verification_id)
+    except ValueError as exc:
+        raise JobPayloadError(
+            f"job payload verification_id is not a valid UUID: {verification_id!r}"
+        ) from exc
 
     raw_documents = data.get("documents") or []
     if not isinstance(raw_documents, list):
@@ -371,13 +425,21 @@ def _find_document(
     return None
 
 
-def _first_document_of_type(
-    documents: list[dict[str, str]], preferred_types: set[str]
+def _primary_govt_document(
+    documents: list[dict[str, str]],
 ) -> dict[str, str] | None:
-    for doc in documents:
-        if doc.get("type") in preferred_types:
-            return doc
-    return documents[0] if documents else None
+    """Return the primary government document, preferring Aadhaar.
+
+    Never falls back to an unrelated upload (selfie, cancelled cheque, ...):
+    a mixed Aadhaar+PAN upload must anchor identity on the Aadhaar, and a job
+    with no government document has no primary document at all.
+    """
+    documents = [doc for doc in (documents or []) if isinstance(doc, dict)]
+    for preferred in (AADHAAR_DOC_TYPES, GOVT_DOC_TYPES):
+        for doc in documents:
+            if str(doc.get("type") or "").strip().lower() in preferred:
+                return doc
+    return None
 
 
 def _safe_url(url: str) -> str:
@@ -396,11 +458,148 @@ def _safe_url(url: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_http_target(url: str) -> tuple[str, str, int, str]:
+    """Validate *url* and return ``(scheme, host, port, pinned_ip)``.
+
+    The returned IP is the one the HTTP client MUST connect to. Resolving once
+    and pinning the result closes the DNS-rebinding TOCTOU window between
+    validation and connect.
+    """
+    import ipaddress
+
+    parsed = urlparse(url)
+    scheme = parsed.scheme
+    if scheme not in {"http", "https"}:
+        raise ImageFetchError(f"unsupported document URL scheme: {scheme!r}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ImageFetchError("document URL is missing hostname")
+    if host in {"localhost", "metadata.google.internal"}:
+        raise ImageFetchError(f"blocked document URL hostname: {host!r}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ImageFetchError(
+            f"cannot resolve document URL host {host!r}: {exc}"
+        ) from exc
+    pinned_ip: str | None = None
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_unspecified
+            or ip.is_reserved
+        ):
+            raise ImageFetchError(
+                f"blocked non-public IP {ip_str} for document URL host {host!r}"
+            )
+        if pinned_ip is None:
+            pinned_ip = ip_str
+    if pinned_ip is None:
+        raise ImageFetchError(
+            f"cannot resolve document URL host {host!r}: no usable address"
+        )
+    return scheme, host, port, pinned_ip
+
+
+def _validate_fetch_url(url: str) -> None:
+    """Block SSRF targets (private/loopback/link-local IPs) and local file reads in real mode."""
+    parsed = urlparse(url)
+    if parsed.scheme == "file":
+        if settings.ml_mode == "real" and os.getenv("KYC_ALLOW_FILE_URLS", "").lower() != "true":
+            raise ImageFetchError("file:// document URLs are disabled in real mode")
+        return
+    _resolve_http_target(url)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, pinned_ip: str) -> None:
+        super().__init__(host, port, timeout=settings.image_download_timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), settings.image_connect_timeout
+        )
+        self.sock.settimeout(settings.image_download_timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, pinned_ip: str) -> None:
+        super().__init__(host, port, timeout=settings.image_download_timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port), settings.image_connect_timeout
+        )
+        sock.settimeout(settings.image_download_timeout)
+        # Keep TLS SNI + certificate hostname verification against the URL host
+        # while the TCP connection goes to the already-validated IP.
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _download_http_document(url: str, max_bytes: int) -> bytes:
+    parsed = urlparse(url)
+    scheme, host, port, pinned_ip = _resolve_http_target(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    conn = (
+        _PinnedHTTPSConnection(host, port, pinned_ip)
+        if scheme == "https"
+        else _PinnedHTTPConnection(host, port, pinned_ip)
+    )
+    try:
+        conn.request(
+            "GET", path, headers={"User-Agent": "techguild-kyc-ml/1.0"}
+        )
+        response = conn.getresponse()
+        if response.status < 200 or response.status >= 300:
+            raise ImageFetchError(
+                f"download failed for {_safe_url(url)}: HTTP {response.status}"
+            )
+        length = response.getheader("Content-Length")
+        if length and length.isdigit() and int(length) > max_bytes:
+            raise ImageFetchError(
+                f"image exceeds MAX_IMAGE_BYTES ({max_bytes} bytes)"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = response.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ImageFetchError(
+                    f"image exceeds MAX_IMAGE_BYTES ({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except ImageFetchError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - normalize to a domain error
+        raise ImageFetchError(
+            f"download failed for {_safe_url(url)}: {exc}"
+        ) from exc
+    finally:
+        conn.close()
+
+
 def fetch_image(url: str) -> Any:
     """Fetch and decode a document image as a BGR ``numpy.ndarray``.
 
     Supports ``http(s)://`` (Cloudinary links from the Go API) and
-    ``file://`` URLs (used by local integration tests).
+    ``file://`` URLs (local/test mode only).
     """
     import cv2
     import numpy as np
@@ -412,6 +611,7 @@ def fetch_image(url: str) -> Any:
     max_bytes = settings.max_image_bytes
 
     if parsed.scheme == "file":
+        _validate_fetch_url(url)
         path = Path(unquote(parsed.path))
         try:
             if path.stat().st_size > max_bytes:
@@ -424,34 +624,7 @@ def fetch_image(url: str) -> Any:
         except OSError as exc:
             raise ImageFetchError(f"cannot read local image: {exc}") from exc
     elif parsed.scheme in {"http", "https"}:
-        import requests
-
-        try:
-            with requests.get(
-                url,
-                stream=True,
-                timeout=(settings.image_connect_timeout, settings.image_download_timeout),
-                headers={"User-Agent": "techguild-kyc-ml/1.0"},
-            ) as response:
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ImageFetchError(
-                            f"image exceeds MAX_IMAGE_BYTES ({max_bytes} bytes)"
-                        )
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-        except ImageFetchError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - normalize to a domain error
-            raise ImageFetchError(
-                f"download failed for {_safe_url(url)}: {exc}"
-            ) from exc
+        data = _download_http_document(url, max_bytes)
     else:
         raise ImageFetchError(f"unsupported document URL scheme: {parsed.scheme!r}")
 
@@ -1649,7 +1822,7 @@ def _crop_face(image: Any, face: Any, scale: float) -> Any:
 
 def mock_ocr(documents: list[dict[str, str]]) -> dict[str, Any]:
     """Deterministic OCR result for smoke tests/CI."""
-    document = _first_document_of_type(documents, GOVT_DOC_TYPES)
+    document = _primary_govt_document(documents)
     confidence = round(settings.mock_ocr_confidence, 4)
 
     return {
@@ -2034,7 +2207,7 @@ class ModelLoader:
         cache: ImageCache,
         primary_bytes: bytes | None = None,
     ) -> dict[str, Any]:
-        document = _first_document_of_type(documents, GOVT_DOC_TYPES)
+        document = _primary_govt_document(documents)
         if document is None:
             return _ocr_error("missing_govt_document")
 
@@ -2218,13 +2391,15 @@ class ModelLoader:
                 continue
             if not text.strip():
                 continue
+            aadhaar = find_aadhaar_in_text(text)
+            if aadhaar and confidence >= settings.doc_in_selfie_min_confidence:
+                if not best_text or confidence >= best_confidence:
+                    best_text = text
+                    best_confidence = confidence
+                break
             if not best_text or confidence > best_confidence:
                 best_text = text
                 best_confidence = confidence
-            if find_aadhaar_in_text(text):
-                best_text = text
-                best_confidence = confidence
-                break
 
         if not best_text.strip():
             result["error"] = "selfie_no_text_detected"
@@ -2708,6 +2883,7 @@ def _fetch_document_bytes(url: str) -> bytes:
     max_bytes = settings.max_image_bytes
 
     if parsed.scheme == "file":
+        _validate_fetch_url(url)
         path = Path(unquote(parsed.path))
         try:
             if path.stat().st_size > max_bytes:
@@ -2720,34 +2896,7 @@ def _fetch_document_bytes(url: str) -> bytes:
         except OSError as exc:
             raise ImageFetchError(f"cannot read local image: {exc}") from exc
     elif parsed.scheme in {"http", "https"}:
-        import requests
-
-        try:
-            with requests.get(
-                url,
-                stream=True,
-                timeout=(settings.image_connect_timeout, settings.image_download_timeout),
-                headers={"User-Agent": "techguild-kyc-ml/1.0"},
-            ) as response:
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ImageFetchError(
-                            f"image exceeds MAX_IMAGE_BYTES ({max_bytes} bytes)"
-                        )
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-        except ImageFetchError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - normalize to a domain error
-            raise ImageFetchError(
-                f"download failed for {_safe_url(url)}: {exc}"
-            ) from exc
+        data = _download_http_document(url, max_bytes)
     else:
         raise ImageFetchError(f"unsupported document URL scheme: {parsed.scheme!r}")
 
@@ -2767,7 +2916,7 @@ def _fetch_primary_document_bytes(
     present or if the fetch fails, so callers can fall back to their previous
     behaviour without turning a fetch failure into a job failure.
     """
-    document = _first_document_of_type(documents, GOVT_DOC_TYPES)
+    document = _primary_govt_document(documents)
     if document is None:
         return None
     url = document.get("url")
@@ -2779,9 +2928,14 @@ def _fetch_primary_document_bytes(
         return None
 
 
-@lru_cache(maxsize=1)
+_trusted_certs_cache: tuple[TrustedCert, ...] | None = None
+
+
 def _load_trusted_certs() -> tuple[TrustedCert, ...] | None:
-    """Load pinned UIDAI certs once. ``None`` means verification is unavailable."""
+    """Load pinned UIDAI certs; cache only successful non-empty results."""
+    global _trusted_certs_cache
+    if _trusted_certs_cache is not None:
+        return _trusted_certs_cache
     try:
         certs = load_pinned_certs(_UIDAI_CERT_DIR)
     except (ValueError, OSError):
@@ -2790,17 +2944,46 @@ def _load_trusted_certs() -> tuple[TrustedCert, ...] | None:
     if not certs:
         logger.warning("kyc.qr_certs_empty dir=%s", _UIDAI_CERT_DIR)
         return None
-    return tuple(certs)
+    _trusted_certs_cache = tuple(certs)
+    return _trusted_certs_cache
+
+
+def _clear_trusted_certs_cache() -> None:
+    global _trusted_certs_cache
+    _trusted_certs_cache = None
+
+
+_load_trusted_certs.cache_clear = _clear_trusted_certs_cache  # type: ignore[attr-defined]
+
+
+_qr_decode_lock = threading.Lock()
+_qr_decode_semaphore: threading.BoundedSemaphore | None = None
+_qr_decode_capacity: int | None = None
+
+
+def _qr_decode_slots() -> threading.BoundedSemaphore:
+    global _qr_decode_semaphore, _qr_decode_capacity
+    capacity = settings.qr_max_concurrent_decodes
+    with _qr_decode_lock:
+        if _qr_decode_semaphore is None or _qr_decode_capacity != capacity:
+            _qr_decode_semaphore = threading.BoundedSemaphore(capacity)
+            _qr_decode_capacity = capacity
+        return _qr_decode_semaphore
 
 
 def _decode_qr_with_timeout(image_bytes: bytes, timeout_seconds: float) -> str:
-    """Run :func:`decode_qr_text` with a wall-clock bound.
+    """Run :func:`decode_qr_text` with a wall-clock bound and concurrency cap.
 
     A daemon thread is used instead of ``ThreadPoolExecutor`` because a decode
     stuck in native code cannot be cancelled; a non-daemon worker would keep the
     interpreter alive at shutdown. On timeout the orphaned daemon thread is
-    abandoned and its eventual result is ignored.
+    abandoned and its eventual result is ignored; it keeps its semaphore slot
+    until native code returns, so repeated timeouts cannot spawn endless threads.
     """
+    slots = _qr_decode_slots()
+    if not slots.acquire(blocking=False):
+        raise _QRDecodeTimeout()
+
     outcome: dict[str, Any] = {}
 
     def _target() -> None:
@@ -2808,9 +2991,15 @@ def _decode_qr_with_timeout(image_bytes: bytes, timeout_seconds: float) -> str:
             outcome["result"] = decode_qr_text(image_bytes)
         except Exception as exc:  # noqa: BLE001 - handed back to the caller
             outcome["error"] = exc
+        finally:
+            slots.release()
 
-    thread = threading.Thread(target=_target, name="kyc-qr-decode", daemon=True)
-    thread.start()
+    try:
+        thread = threading.Thread(target=_target, name="kyc-qr-decode", daemon=True)
+        thread.start()
+    except Exception:
+        slots.release()
+        raise
     thread.join(timeout_seconds)
 
     if thread.is_alive():
@@ -2880,7 +3069,7 @@ def run_document_validation(
         result["qr_attempted"] = True
 
         documents = job.get("documents") or []
-        document = _first_document_of_type(documents, GOVT_DOC_TYPES)
+        document = _primary_govt_document(documents)
         if document is None or not str(document.get("url") or "").strip():
             result["overall"] = "failed"
             result["qr_error"] = "no_document"
@@ -3007,6 +3196,10 @@ def determine_review_priority(
         or face_result.get("business_docs_decision")
         or ""
     ).strip()
+    face_disabled = not face_result.get("enabled", True) or (
+        not settings.face_match_enabled
+        and face_result.get("error") == "face_match_disabled"
+    )
     if business_decision:
         if business_decision == "approve":
             raw_priority = PRIORITY_AUTO_ELIGIBLE
@@ -3020,34 +3213,14 @@ def determine_review_priority(
                 "kyc.business_docs_manual raw=manual_review decision=%s",
                 business_decision,
             )
-    elif (
-        face_result.get("document_in_selfie_decision") == "approve"
-        and settings.ml_mode == "real"
-    ):
-        # Phase B: with FACE_MATCH_ENABLED=false the document-in-selfie verdict
-        # is an individual record's identity anchor, and the Go router only
-        # auto-approves when this AI recommendation is auto_eligible.
-        # Mock mode is excluded on purpose: it never touched a real image, so a
-        # synthetic verdict must not promote a job (this is the routing the
-        # Phase A test test_determine_review_priority_unchanged pins).
-        raw_priority = PRIORITY_AUTO_ELIGIBLE
-        logger.info("kyc.doc_in_selfie_approved raw=auto_eligible")
-    elif not face_result.get("enabled", True) or (
-        not settings.face_match_enabled
-        and face_result.get("error") == "face_match_disabled"
-    ):
-        raw_priority = PRIORITY_MANUAL_REVIEW
-        logger.info(
-            "kyc.face_disabled raw=manual_review reason=face_match_disabled"
-        )
-    elif not face_error and face_similarity < settings.threshold_face_reject:
+    elif not face_disabled and not face_error and face_similarity < settings.threshold_face_reject:
         raw_priority = PRIORITY_AUTO_REJECT
     elif not liveness_error and liveness_score < settings.threshold_live_reject:
         raw_priority = PRIORITY_AUTO_REJECT
     # Incomplete evidence (failed stage, missing/empty OCR output) always needs
     # a human; never auto-approve on it even if a malformed upstream result
     # carries a high confidence value.
-    elif face_error or liveness_error or ocr_error or not ocr_text:
+    elif (not face_disabled and face_error) or liveness_error or ocr_error or not ocr_text:
         raw_priority = PRIORITY_MANUAL_REVIEW
     # Phase 5 "second reference corroboration": when a non-Aadhaar reference
     # wins the comparison but the (QR-anchored) Aadhaar score is severely
@@ -3069,6 +3242,24 @@ def determine_review_priority(
                 "max_score": face_similarity,
                 "aadhaar_similarity": aadhaar_score,
             },
+        )
+    elif (
+        face_result.get("document_in_selfie_decision") == "approve"
+        and settings.ml_mode == "real"
+        and liveness_score >= settings.threshold_live_pass
+        and ocr_confidence >= settings.threshold_ocr_pass
+    ):
+        # Phase B: with FACE_MATCH_ENABLED=false the document-in-selfie verdict
+        # is an individual record's identity anchor, and the Go router only
+        # auto-approves when this AI recommendation is auto_eligible.
+        # Hard fraud (face/liveness reject), stage errors, missing OCR, and
+        # second-reference divergence above always run FIRST.
+        raw_priority = PRIORITY_AUTO_ELIGIBLE
+        logger.info("kyc.doc_in_selfie_approved raw=auto_eligible")
+    elif face_disabled:
+        raw_priority = PRIORITY_MANUAL_REVIEW
+        logger.info(
+            "kyc.face_disabled raw=manual_review reason=face_match_disabled"
         )
     elif (
         face_similarity >= settings.threshold_face_auto_pass
@@ -3253,6 +3444,8 @@ def mark_failed(verification_id: str, reason_code: str) -> None:
                        updated_at = NOW()
                  WHERE id = %s::uuid
                    AND ml_status <> 'ml_completed'
+                   AND system_escalated_at IS NULL
+                   AND routing_state = 'pending'
                 """,
                 (reason, verification_id),
             )
@@ -3311,11 +3504,40 @@ def process_job(
             "skipped": True,
         }
 
+    business_job = is_business_job(job)
     primary_bytes: bytes | None = None
     # Only real mode builds a shared cache; mock mode never fetches images, so
     # the document-in-selfie stage creates its own cache if it needs one.
-    cache: ImageCache | None = None
-    if settings.ml_mode == "mock":
+    cache: ImageCache | None = ImageCache() if settings.ml_mode == "real" else None
+    if business_job:
+        # Business KYC has no selfie and no government document: the selected
+        # business document + cancelled cheque are the only OCR inputs, so the
+        # individual OCR/face/liveness/selfie stages are skipped entirely.
+        ocr_result = {
+            "engine": "skipped",
+            "text": "",
+            "ocr_confidence": 0.0,
+            "confidence": 0.0,
+            "error": None,
+        }
+        face_result = _make_face_disabled_result(
+            doc_types=[d.get("type", "unknown") for d in job.get("documents", [])]
+        )
+        liveness_result = {
+            "enabled": False,
+            "engine": "skipped",
+            "liveness_score": 0.0,
+            "is_live": False,
+            "selfie_present": False,
+            "error": "missing_selfie",
+        }
+        if settings.ml_mode == "mock":
+            ml_vendor = ML_VENDOR_MOCK
+            ml_model_version = ML_MODEL_VERSION_MOCK
+        else:
+            ml_vendor = ML_VENDOR_REAL
+            ml_model_version = loader.model_version
+    elif settings.ml_mode == "mock":
         ocr_result = mock_ocr(job["documents"])
         if settings.face_match_enabled:
             face_result = mock_face_match(job["documents"])
@@ -3351,7 +3573,12 @@ def process_job(
     # Phase A: document-in-selfie verification. The Go router gates
     # auto-approval on document_in_selfie_decision/score/match, so these keys
     # must be written for both the real and the mock pipeline.
-    if settings.doc_in_selfie_enabled:
+    if business_job:
+        face_result["document_in_selfie"] = {"attempted": False}
+        face_result["document_in_selfie_decision"] = "manual"
+        face_result["document_in_selfie_score"] = 0
+        face_result["document_in_selfie_match"] = False
+    elif settings.doc_in_selfie_enabled:
         try:
             selfie_ocr = loader.run_selfie_document_ocr(job["documents"], cache)
         except Exception as exc:  # noqa: BLE001 - must never fail the job
@@ -3412,7 +3639,7 @@ def process_job(
     # checked against the identifier on the form, and the cancelled cheque
     # against the bank details on the form. The verdict is written BEFORE
     # determine_review_priority so the routing branch can read it.
-    if is_business_job(job):
+    if business_job:
         selected_doc_type = resolve_business_doc_type(payload, job["documents"])
         uploaded_business_info = _business_uploaded_ocr(payload)
         uploaded_business_info["selected_business_doc"] = job.get("selected_business_doc") or uploaded_business_info.get("selected_business_doc") or selected_doc_type
@@ -3474,6 +3701,8 @@ def process_job(
         face_result["business_docs_match"] = (
             business_comparison["decision"] == "approve"
         )
+        _log_biz = uploaded_business_info.get("business_info") if isinstance(uploaded_business_info.get("business_info"), dict) else {}
+        _log_bank = uploaded_business_info.get("bank_details") if isinstance(uploaded_business_info.get("bank_details"), dict) else {}
         logger.info(
             "kyc.business_docs decision=%s score=%s reason=%s signals=%s "
             "doc_type=%s uploaded_gstin=%s uploaded_pan=%s "
@@ -3483,11 +3712,11 @@ def process_job(
             business_comparison["reason"],
             ",".join(str(signal) for signal in business_comparison.get("signals") or []),
             business_ocr.get("primary_doc_type"),
-            bool(uploaded_business_info.get("gstin")),
-            bool(uploaded_business_info.get("pan_number")),
-            bool(uploaded_business_info.get("registration_number")),
-            bool(uploaded_business_info.get("ifsc_code")),
-            bool(uploaded_business_info.get("account_number")),
+            bool(_log_biz.get("gstin")),
+            bool(_log_biz.get("pan")),
+            bool(_log_biz.get("reg_no")),
+            bool(_log_bank.get("ifsc")),
+            bool(_log_bank.get("account_number")),
         )
 
     # Privacy invariant: the full 12-digit Aadhaar number is used only for the
@@ -3506,9 +3735,12 @@ def process_job(
 
     # Phase 2.5: observational QR metadata only. determine_review_priority keeps
     # its Phase 1 signature and never sees this value.
-    doc_validation = run_document_validation(
-        job, ocr_result, primary_bytes=primary_bytes
-    )
+    if business_job:
+        doc_validation = {"overall": "not_attempted"}
+    else:
+        doc_validation = run_document_validation(
+            job, ocr_result, primary_bytes=primary_bytes
+        )
     ocr_result["document_validation"] = doc_validation
 
     # Phase 3: (effective, raw). The effective priority keeps the legacy
@@ -3643,7 +3875,7 @@ class KYCWorker:
         self._group_ready = False
         self.model_loader = model_loader or get_model_loader()
 
-        default_name = f"{socket.gethostname()}-{os.getpid()}"
+        default_name = socket.gethostname() or f"worker-{os.getpid()}"
         self.consumer_name = settings.kyc_consumer_name or default_name
 
     # -- lifecycle ---------------------------------------------------------
@@ -3725,6 +3957,10 @@ class KYCWorker:
                 if not pending_replayed:
                     self._drain_pending()
                     pending_replayed = True
+                else:
+                    # A job that failed earlier in this process sits in our PEL;
+                    # reclaim it once idle so retries happen without a restart.
+                    self._claim_stale_pending()
                 self._read_batch()
             except ResponseError as exc:
                 if "NOGROUP" in str(exc).upper():
@@ -3766,12 +4002,46 @@ class KYCWorker:
 
         self._group_ready = True
 
+    def _claim_stale_pending(self) -> None:
+        """Take over pending entries abandoned by other/previous consumers."""
+        if settings.kyc_pending_claim_idle_ms <= 0:
+            return
+        cursor = "0-0"
+        while not self._stop_event.is_set():
+            claimed = self.redis_client.xautoclaim(
+                name=settings.kyc_stream,
+                groupname=settings.kyc_consumer_group,
+                consumername=self.consumer_name,
+                min_idle_time=settings.kyc_pending_claim_idle_ms,
+                start_id=cursor,
+                count=settings.kyc_batch_size,
+            )
+            # redis-py 5.x returns (next_cursor, entries, deleted_ids); older
+            # versions returned just (next_cursor, entries).
+            if isinstance(claimed, (tuple, list)):
+                cursor = str(claimed[0]) if claimed else "0-0"
+                entries = claimed[1] if len(claimed) > 1 else []
+            else:
+                cursor, entries = "0-0", claimed or []
+            entries = list(entries or [])
+            logger.info(
+                "Claimed %d stale pending entries from Redis", len(entries)
+            )
+            for message in entries:
+                message_id, _fields = _unpack_stream_message(message)
+                if not message_id:
+                    continue
+                self._handle_message(message)
+            if cursor in {"0-0", "0"} or len(entries) < settings.kyc_batch_size:
+                return
+
     def _drain_pending(self) -> None:
         """Replay entries left pending by a previous worker run.
 
-        ``XREADGROUP`` with ID ``0`` returns the current consumer's Pending
-        Entries List (unacknowledged messages) instead of new messages. This
-        runs once at startup, before the normal ``>`` read loop.
+        Stale entries from dead consumers are claimed with ``XAUTOCLAIM``;
+        ``XREADGROUP`` with ID ``0`` then returns this consumer's own Pending
+        Entries List (unacknowledged messages). This runs once at startup,
+        before the normal ``>`` read loop.
         """
         logger.info(
             "Checking pending Redis stream messages (stream=%s, group=%s, consumer=%s, id=0)",
@@ -3779,6 +4049,10 @@ class KYCWorker:
             settings.kyc_consumer_group,
             self.consumer_name,
         )
+        try:
+            self._claim_stale_pending()
+        except ResponseError as exc:
+            logger.warning("XAUTOCLAIM unavailable or failed: %s", exc)
         seen: set[str] = set()
 
         while not self._stop_event.is_set():
@@ -3843,6 +4117,10 @@ class KYCWorker:
         message_id, fields = _unpack_stream_message(message)
         if not message_id or not fields:
             logger.error("Ignoring malformed Redis stream entry: %r", message)
+            if message_id:
+                self.redis_client.xack(
+                    settings.kyc_stream, settings.kyc_consumer_group, message_id
+                )
             return
 
         payload = fields.get(PAYLOAD_FIELD)
@@ -3853,14 +4131,27 @@ class KYCWorker:
 
         if payload is None:
             logger.error(
-                "KYC stream message %s has no %r field; leaving it pending",
+                "KYC stream message %s has no %r field; acknowledging poison entry",
                 message_id,
                 PAYLOAD_FIELD,
+            )
+            self.redis_client.xack(
+                settings.kyc_stream, settings.kyc_consumer_group, message_id
             )
             return
 
         try:
             result = process_job(payload, self.model_loader)
+        except JobPayloadError as exc:
+            logger.error(
+                "KYC job %s has invalid payload (%s); acknowledging poison entry",
+                message_id,
+                exc,
+            )
+            self.redis_client.xack(
+                settings.kyc_stream, settings.kyc_consumer_group, message_id
+            )
+            return
         except Exception as exc:  # noqa: BLE001 - one bad job must not kill worker
             verification_id = _extract_verification_id(payload)
             logger.exception(
@@ -3878,9 +4169,9 @@ class KYCWorker:
                         verification_id,
                     )
 
-            # Deliberately no XACK here: the entry stays in the consumer
-            # group's Pending Entries List for a future retry/DLQ (XAUTOCLAIM)
-            # implementation.
+            self._record_delivery_failure(
+                message_id, payload, verification_id, exc
+            )
             return
 
         self.redis_client.xack(
@@ -3892,6 +4183,77 @@ class KYCWorker:
             message_id,
             result["verification_id"],
             result.get("review_priority", "<skipped>"),
+        )
+
+    def _delivery_attempts_key(self, message_id: str) -> str:
+        return (
+            f"{settings.kyc_stream}:delivery:"
+            f"{settings.kyc_consumer_group}:{message_id}"
+        )
+
+    def _record_delivery_failure(
+        self,
+        message_id: str,
+        payload: Any,
+        verification_id: str | None,
+        exc: Exception,
+    ) -> None:
+        """Leave transient failures pending; dead-letter after N attempts.
+
+        The PEL entry is retried by ``_claim_stale_pending`` after the idle
+        window. A permanent failure is copied to the dead-letter stream and
+        XACKed so it cannot loop forever.
+        """
+        key = self._delivery_attempts_key(message_id)
+        try:
+            attempts = int(self.redis_client.incr(key))
+            self.redis_client.expire(key, _DELIVERY_ATTEMPT_TTL_SECONDS)
+        except Exception:  # noqa: BLE001 - without a counter, keep the entry pending
+            logger.exception(
+                "Failed to record delivery attempt for KYC job %s; leaving pending",
+                message_id,
+            )
+            return
+
+        if attempts < settings.kyc_max_delivery_attempts:
+            logger.warning(
+                "KYC job %s failed (attempt %d/%d); will retry after idle window",
+                message_id,
+                attempts,
+                settings.kyc_max_delivery_attempts,
+            )
+            return
+
+        stored_payload = (
+            payload
+            if isinstance(payload, (str, bytes))
+            else json.dumps(payload, default=str)
+        )
+        dlq_fields = {
+            PAYLOAD_FIELD: stored_payload,
+            "original_stream": settings.kyc_stream,
+            "original_message_id": message_id,
+            "verification_id": verification_id or "unknown",
+            "error_type": type(exc).__name__,
+            "attempts": str(attempts),
+        }
+        try:
+            self.redis_client.xadd(
+                settings.kyc_dead_letter_stream, dlq_fields
+            )
+            self.redis_client.xack(
+                settings.kyc_stream, settings.kyc_consumer_group, message_id
+            )
+        except Exception:  # noqa: BLE001 - never ack if dead-lettering failed
+            logger.exception(
+                "Failed to dead-letter KYC job %s; leaving pending", message_id
+            )
+            return
+        logger.error(
+            "KYC job %s dead-lettered to %s after %d attempts",
+            message_id,
+            settings.kyc_dead_letter_stream,
+            attempts,
         )
 
 

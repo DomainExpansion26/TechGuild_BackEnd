@@ -526,6 +526,52 @@ class _RealBusinessLoader:
         return "", 0.0
 
 
+def test_business_job_skips_individual_document_stages(monkeypatch):
+    """Business KYC must not run individual OCR/face/liveness/selfie stages."""
+    _mock_settings(monkeypatch)
+    monkeypatch.setattr(worker, "mark_processing", lambda verification_id: True)
+    monkeypatch.setattr(
+        worker,
+        "mock_ocr",
+        lambda documents: (_ for _ in ()).throw(AssertionError("mock_ocr called")),
+    )
+    monkeypatch.setattr(
+        worker,
+        "run_document_validation",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("run_document_validation called")
+        ),
+    )
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        worker, "save_results", lambda **kwargs: (captured.update(kwargs), True)[1]
+    )
+    monkeypatch.setattr(
+        worker, "mock_business_document_text", lambda documents: dict(BUSINESS_TEXTS)
+    )
+
+    class _NoStageLoader:
+        def run_ocr(self, *args, **kwargs):
+            raise AssertionError("run_ocr called")
+
+        def run_face_match(self, *args, **kwargs):
+            raise AssertionError("run_face_match called")
+
+        def run_liveness(self, *args, **kwargs):
+            raise AssertionError("run_liveness called")
+
+        def run_selfie_document_ocr(self, *args, **kwargs):
+            raise AssertionError("run_selfie_document_ocr called")
+
+    result = worker.process_job(
+        json.dumps(BUSINESS_PAYLOAD_WITH_VALUES), _NoStageLoader()
+    )
+
+    assert result["ml_status"] == "ml_completed"
+    assert captured["face_result"]["business_docs_decision"] == "approve"
+    assert captured["face_result"]["document_in_selfie"] == {"attempted": False}
+
+
 def test_real_business_job_ocrs_selected_and_cheque_with_shared_engine(monkeypatch):
     monkeypatch.setattr(
         worker,
@@ -568,21 +614,49 @@ def test_real_business_job_ocrs_selected_and_cheque_with_shared_engine(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# Phase G: selected_business_doc == "pan" routes to manual (hash cannot be compared)
+# Phase G: selected_business_doc == "pan"
 # ---------------------------------------------------------------------------
 
-# For PAN, the uploaded value is a HASH (not the actual PAN), so it will never
-# match the PAN extracted from OCR. Simulate by using a different uploaded PAN.
+# The Go producer decrypts PAN to plaintext before publishing, so a plaintext
+# PAN can approve; a 64-hex SHA-256 hash must never match plaintext OCR.
+import hashlib
+
+BUSINESS_PAYLOAD_PAN_SELECTED = {
+    **BUSINESS_PAYLOAD,
+    "business_info": {"gstin": GSTIN, "pan": PAN, "reg_no": ""},
+    "bank_details": {"ifsc": IFSC, "account_number": "12345678901"},
+    "selected_business_doc": "pan_card",
+}
+
 BUSINESS_PAYLOAD_PAN_SELECTED_HASH = {
     **BUSINESS_PAYLOAD,
-    "business_info": {"gstin": GSTIN, "pan": "HASHED_PAN_VALUE", "reg_no": ""},
+    "business_info": {
+        "gstin": GSTIN,
+        "pan": hashlib.sha256(PAN.encode()).hexdigest(),
+        "reg_no": "",
+    },
     "bank_details": {"ifsc": IFSC, "account_number": "12345678901"},
     "selected_business_doc": "pan_card",
 }
 
 
+def test_business_pan_selected_with_plaintext_pan_can_approve(monkeypatch):
+    _mock_settings(monkeypatch)
+    result, captured = _run_process_job(
+        monkeypatch,
+        BUSINESS_PAYLOAD_PAN_SELECTED,
+        texts=BUSINESS_TEXTS,
+    )
+
+    face = captured["face_result"]
+    assert face["business_docs_decision"] == "approve"
+    assert face["business_docs_score"] == 100
+    assert result["ai_recommended_priority"] == worker.PRIORITY_AUTO_ELIGIBLE
+    assert face["business_docs"]["extracted_biz_num"] == PAN
+
+
 def test_business_pan_selected_routes_to_manual(monkeypatch):
-    """Security limitation: PAN is a hash; cannot OCR-match it. Must route to manual."""
+    """Security: 64-hex SHA-256 PAN hash must never match plaintext OCR."""
     def _no_fetch(url):
         raise AssertionError("mock mode must not fetch document images")
 
@@ -605,6 +679,7 @@ def test_business_pan_selected_routes_to_manual(monkeypatch):
     assert face["business_docs"]["primary_doc_type"] == "pan_card"
     assert face["business_docs"]["extracted_biz_num"] == PAN
     assert face["business_docs"]["reason"] == "mismatch"
+    assert "identifier_hashed" in face["business_docs"]["signals"]
 
 
 def test_business_incorporation_selected_can_approve(monkeypatch):

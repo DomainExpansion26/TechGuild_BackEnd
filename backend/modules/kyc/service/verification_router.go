@@ -860,6 +860,13 @@ func routerRejectGuardSQL(dialect string) string {
 		UPDATE verification_records
 		   SET status = 'rejected',
 		       rejected_at = NOW(),
+		       auto_rejected_at = NOW(),
+		       rejection_reason = CASE
+		           WHEN face_match_result->>'document_in_selfie_decision' = 'reject'
+		            AND (face_match_result->>'document_in_selfie_score')::int = -100
+		               THEN 'Document details in selfie did not match your submitted ID. Please re-upload a clear selfie holding your original ID.'
+		           ELSE 'Liveness verification failed. Please re-upload a clear, live selfie in good lighting.'
+		       END,
 		       review_priority = 'auto_reject',
 		       routing_state = 'routed',
 		       shadow_mode_applied = ?,
@@ -885,6 +892,13 @@ func routerRejectGuardSQL(dialect string) string {
 		UPDATE verification_records
 		   SET status = 'rejected',
 		       rejected_at = CURRENT_TIMESTAMP,
+		       auto_rejected_at = CURRENT_TIMESTAMP,
+		       rejection_reason = CASE
+		           WHEN json_extract(face_match_result, '$.document_in_selfie_decision') = 'reject'
+		            AND CAST(json_extract(face_match_result, '$.document_in_selfie_score') AS INTEGER) = -100
+		               THEN 'Document details in selfie did not match your submitted ID. Please re-upload a clear selfie holding your original ID.'
+		           ELSE 'Liveness verification failed. Please re-upload a clear, live selfie in good lighting.'
+		       END,
 		       review_priority = 'auto_reject',
 		       routing_state = 'routed',
 		       shadow_mode_applied = ?,

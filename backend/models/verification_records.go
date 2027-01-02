@@ -70,6 +70,8 @@ type VerificationRecord struct {
 	// Deduplication Hashes (Unique constraints lagane ke liye)
 	GovtIDHash      string `gorm:"size:64;index"`
 	BusinessPANHash string `gorm:"size:64;index"`
+	// Encrypted business PAN for ML worker document matching (never stored in plaintext).
+	BusinessPANEnc string `gorm:"size:255"`
 
 	// Business Information
 	BusinessName        string `gorm:"size:255"`

@@ -235,7 +235,7 @@ func TestBulkApprove_RunsSideEffectsInSameTransaction(t *testing.T) {
 
 	repo := NewVerificationRecordsRepository()
 	hookCalls := 0
-	err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(), func(tx *gorm.DB, rec *models.VerificationRecord) error {
+	_, err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(), func(tx *gorm.DB, rec *models.VerificationRecord) error {
 		hookCalls++
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.GovtIDDedup{
 			GovtIDHash: rec.GovtIDHash,
@@ -285,7 +285,7 @@ func TestBulkApprove_RollsBackWhenSideEffectFails(t *testing.T) {
 
 	repo := NewVerificationRecordsRepository()
 	boom := fmt.Errorf("simulated side-effect failure")
-	err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(),
+	_, err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(),
 		func(tx *gorm.DB, rec *models.VerificationRecord) error { return boom })
 	if err == nil {
 		t.Fatal("BulkApprove swallowed a side-effect failure")
@@ -305,16 +305,16 @@ func TestBulkApprove_ValidatesInput(t *testing.T) {
 	repo := NewVerificationRecordsRepository()
 	adminID := uuid.New()
 
-	if err := repo.BulkApprove(nil, adminID, nil); err == nil {
+	if _, err := repo.BulkApprove(nil, adminID, nil); err == nil {
 		t.Fatal("BulkApprove accepted an empty ID list")
 	}
 
-	if err := repo.BulkApprove([]string{"not-a-uuid"}, adminID, nil); err == nil {
+	if _, err := repo.BulkApprove([]string{"not-a-uuid"}, adminID, nil); err == nil {
 		t.Fatal("BulkApprove accepted an invalid verification UUID")
 	}
 
 	valid := uuid.NewString()
-	if err := repo.BulkApprove([]string{valid, "still-not-a-uuid"}, adminID, nil); err == nil {
+	if _, err := repo.BulkApprove([]string{valid, "still-not-a-uuid"}, adminID, nil); err == nil {
 		t.Fatal("BulkApprove accepted a list containing an invalid verification UUID")
 	}
 }
@@ -401,7 +401,7 @@ func TestBulkApprove_NoopOnNonPending(t *testing.T) {
 
 	repo := NewVerificationRecordsRepository()
 	hookCalls := 0
-	err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(), func(*gorm.DB, *models.VerificationRecord) error {
+	_, err := repo.BulkApprove([]string{record.ID.String()}, uuid.New(), func(*gorm.DB, *models.VerificationRecord) error {
 		hookCalls++
 		return nil
 	})
@@ -440,5 +440,180 @@ func TestMarkManualAction_RejectsNonPending(t *testing.T) {
 	}
 	if audits != 0 {
 		t.Fatalf("audit entries written for a rejected non-pending action: %d", audits)
+	}
+}
+
+func TestBulkApprove_CountsOnlyTransitionedRecords(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	pending := seedVerificationRecord(t, db, user.ID, nil)
+	alreadyApproved := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.Status = models.VerificationApproved
+	})
+
+	repo := NewVerificationRecordsRepository()
+	ids := []string{pending.ID.String(), alreadyApproved.ID.String(), pending.ID.String()}
+
+	count, err := repo.BulkApprove(ids, uuid.New(), nil)
+	if err != nil {
+		t.Fatalf("BulkApprove returned an error: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("first BulkApprove count = %d, want 1 (already-approved/duplicate excluded)", count)
+	}
+
+	count, err = repo.BulkApprove(ids, uuid.New(), nil)
+	if err != nil {
+		t.Fatalf("second BulkApprove returned an error: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("second BulkApprove count = %d, want 0 (idempotent no-op)", count)
+	}
+}
+
+func TestRequestManualReview_RequiresRoutedPending(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	pendingRouting := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.RoutingState = models.RoutingPending
+		r.ReviewPriority = models.ReviewPriorityAutoEligible
+	})
+
+	repo := NewVerificationRecordsRepository()
+	adminID := uuid.New()
+	if err := repo.RequestManualReview(pendingRouting.ID.String(), adminID, "needs eyes"); err == nil {
+		t.Fatal("RequestManualReview accepted a routing_state=pending record")
+	}
+
+	var unchanged models.VerificationRecord
+	if err := db.First(&unchanged, "id = ?", pendingRouting.ID).Error; err != nil {
+		t.Fatalf("reload record: %v", err)
+	}
+	if unchanged.AdminReviewRequestedAt != nil || unchanged.BulkReviewRequestedAt != nil {
+		t.Error("rejected escalation mutated admin/bulk review fields")
+	}
+
+	routed := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.RoutingState = models.RoutingRouted
+		r.ReviewPriority = models.ReviewPriorityAutoEligible
+	})
+	if err := repo.RequestManualReview(routed.ID.String(), adminID, "needs eyes"); err != nil {
+		t.Fatalf("RequestManualReview on routed record returned an error: %v", err)
+	}
+
+	var updated models.VerificationRecord
+	if err := db.First(&updated, "id = ?", routed.ID).Error; err != nil {
+		t.Fatalf("reload routed record: %v", err)
+	}
+	if updated.ReviewPriority != models.ReviewPriorityManual {
+		t.Errorf("review_priority = %q, want manual_review", updated.ReviewPriority)
+	}
+	if updated.AdminReviewRequestedAt == nil || updated.AdminReviewRequestedBy == nil {
+		t.Error("admin review request fields were not stamped")
+	}
+}
+
+func TestReplaceDocument_SwapsDocsAndUpdatesSelectedBusinessDoc(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	record := seedVerificationRecord(t, db, user.ID, func(r *models.VerificationRecord) {
+		r.Type = models.VerificationBusiness
+		r.SelectedBusinessDoc = models.DocTypeGSTCert
+	})
+
+	oldDocs := []models.VerificationDocument{
+		{VerificationRecordID: record.ID, DocumentType: models.DocTypeGSTCert, FileURL: "https://cdn.example/old-gst.jpg"},
+		{VerificationRecordID: record.ID, DocumentType: models.DocTypePANCard, FileURL: "https://cdn.example/old-pan.jpg"},
+		{VerificationRecordID: record.ID, DocumentType: models.DocTypeCancelledCheque, FileURL: "https://cdn.example/cheque.jpg"},
+	}
+	if err := db.Create(&oldDocs).Error; err != nil {
+		t.Fatalf("seed documents: %v", err)
+	}
+
+	repo := NewVerificationRecordsRepository()
+	newDoc := &models.VerificationDocument{
+		VerificationRecordID: record.ID,
+		DocumentType:         models.DocTypeIncCert,
+		FileURL:              "https://cdn.example/new-inc.pdf",
+		PublicID:             "verification_documents/new-inc",
+		ContentType:          "application/pdf",
+	}
+	if err := repo.ReplaceDocument(newDoc, []string{models.DocTypeGSTCert, models.DocTypePANCard}, models.DocTypeIncCert); err != nil {
+		t.Fatalf("ReplaceDocument returned an error: %v", err)
+	}
+
+	var docs []models.VerificationDocument
+	if err := db.Where("verification_record_id = ?", record.ID).Find(&docs).Error; err != nil {
+		t.Fatalf("load documents: %v", err)
+	}
+	if len(docs) != 2 {
+		t.Fatalf("document count = %d, want 2 (cheque + new doc): %+v", len(docs), docs)
+	}
+	foundNew := false
+	for _, d := range docs {
+		if d.DocumentType == models.DocTypeIncCert {
+			foundNew = true
+			if d.ContentType != "application/pdf" {
+				t.Errorf("new doc ContentType = %q, want application/pdf", d.ContentType)
+			}
+		}
+		if d.DocumentType == models.DocTypeGSTCert || d.DocumentType == models.DocTypePANCard {
+			t.Errorf("superseded document %q survived replacement", d.DocumentType)
+		}
+	}
+	if !foundNew {
+		t.Fatal("new document was not inserted")
+	}
+
+	var refreshed models.VerificationRecord
+	if err := db.First(&refreshed, "id = ?", record.ID).Error; err != nil {
+		t.Fatalf("reload record: %v", err)
+	}
+	if refreshed.SelectedBusinessDoc != models.DocTypeIncCert {
+		t.Errorf("selected_business_doc = %q, want %q", refreshed.SelectedBusinessDoc, models.DocTypeIncCert)
+	}
+}
+
+func TestGetDocumentsByRecordIDs_GroupsDocumentsInOneQuery(t *testing.T) {
+	db := setupVerificationTestDB(t)
+	user := createTestUser(t, db)
+	first := seedVerificationRecord(t, db, user.ID, nil)
+	second := seedVerificationRecord(t, db, user.ID, nil)
+	empty := seedVerificationRecord(t, db, user.ID, nil)
+
+	docs := []models.VerificationDocument{
+		{VerificationRecordID: first.ID, DocumentType: models.DocTypeAadhaar, FileURL: "https://cdn.example/a.jpg"},
+		{VerificationRecordID: first.ID, DocumentType: models.DocTypeSelfie, FileURL: "https://cdn.example/s.jpg"},
+		{VerificationRecordID: second.ID, DocumentType: models.DocTypePANCard, FileURL: "https://cdn.example/p.jpg"},
+	}
+	if err := db.Create(&docs).Error; err != nil {
+		t.Fatalf("seed documents: %v", err)
+	}
+
+	repo := NewVerificationRecordsRepository()
+	grouped, err := repo.GetDocumentsByRecordIDs([]uuid.UUID{first.ID, second.ID, empty.ID})
+	if err != nil {
+		t.Fatalf("GetDocumentsByRecordIDs returned an error: %v", err)
+	}
+
+	if len(grouped) != 2 {
+		t.Fatalf("grouped records = %d, want 2 (empty record omitted)", len(grouped))
+	}
+	if got := len(grouped[first.ID.String()]); got != 2 {
+		t.Errorf("first record docs = %d, want 2", got)
+	}
+	if got := len(grouped[second.ID.String()]); got != 1 {
+		t.Errorf("second record docs = %d, want 1", got)
+	}
+	if got := grouped[empty.ID.String()]; len(got) != 0 {
+		t.Errorf("empty record docs = %d, want 0", len(got))
+	}
+
+	emptyResult, err := repo.GetDocumentsByRecordIDs(nil)
+	if err != nil {
+		t.Fatalf("GetDocumentsByRecordIDs(nil) returned an error: %v", err)
+	}
+	if len(emptyResult) != 0 {
+		t.Errorf("GetDocumentsByRecordIDs(nil) = %v, want empty map", emptyResult)
 	}
 }

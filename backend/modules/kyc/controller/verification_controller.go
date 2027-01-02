@@ -59,6 +59,11 @@ func mapVerificationError(err error) error {
 		return huma.Error409Conflict(err.Error())
 	}
 
+	// Map ML queue/Redis outage to 503 Service Unavailable.
+	if errors.Is(err, apperrors.ErrMLQueueFailed) {
+		return huma.Error503ServiceUnavailable("Verification service is temporarily unavailable. Please try again shortly.")
+	}
+
 	// Map state errors to 400 Bad Request
 	if errors.Is(err, apperrors.ErrAlreadySubmitted) || errors.Is(err, apperrors.ErrInvalidState) {
 		return huma.Error400BadRequest(err.Error())
@@ -218,7 +223,7 @@ func (c *VerificationController) SubmitVerificationHandler(ctx context.Context, 
 	// Resolve the true client IP (honours X-Forwarded-For only when the peer
 	// is a configured trusted proxy) and capture the User-Agent for the
 	// attempt audit trail.
-	clientIP, err := c.ipResolver.Resolve(input.ClientAddrResolver.RemoteAddr, input.ForwardedFor)
+	clientIP, err := c.resolveClientIP(input.ClientAddrResolver.RemoteAddr, input.ForwardedFor)
 	if err != nil {
 		return nil, huma.Error400BadRequest("invalid client address")
 	}
@@ -396,6 +401,57 @@ func extractJSONString(m map[string]interface{}, keys ...string) *string {
 	return nil
 }
 
+func extractJSONBool(m map[string]interface{}, keys ...string) *bool {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok {
+			continue
+		}
+		switch b := v.(type) {
+		case bool:
+			return &b
+		case string:
+			if parsed, err := strconv.ParseBool(b); err == nil {
+				return &parsed
+			}
+		}
+	}
+	return nil
+}
+
+// nestedJSONMap walks nested JSON objects, returning nil on any non-object.
+func nestedJSONMap(m map[string]interface{}, keys ...string) map[string]interface{} {
+	current := m
+	for _, k := range keys {
+		if current == nil {
+			return nil
+		}
+		next, ok := current[k].(map[string]interface{})
+		if !ok {
+			return nil
+		}
+		current = next
+	}
+	return current
+}
+
+func extractJSONStringSlice(m map[string]interface{}, key string) []string {
+	raw, ok := m[key].([]interface{})
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // parseAIScores converts the JSONB result columns into the DTO. Returns nil if
 // none of the blobs contained any usable data.
 func parseAIScores(rec *models.VerificationRecord) *kycdto.VerificationAIScores {
@@ -405,6 +461,49 @@ func parseAIScores(rec *models.VerificationRecord) *kycdto.VerificationAIScores 
 	if face := unmarshalJSONB(rec.FaceMatchResult); face != nil {
 		if v := extractJSONFloat(face, "face_similarity", "similarity", "face_match_score"); v != nil {
 			scores.FaceSimilarity = v
+			populated = true
+		}
+		docComparison := nestedJSONMap(face, "document_in_selfie", "comparison")
+		if v := extractJSONString(face, "document_in_selfie_decision"); v != nil {
+			scores.DocumentInSelfieDecision = v
+			populated = true
+		} else if v := extractJSONString(docComparison, "decision"); v != nil {
+			scores.DocumentInSelfieDecision = v
+			populated = true
+		}
+		if v := extractJSONFloat(face, "document_in_selfie_score"); v != nil {
+			scores.DocumentInSelfieScore = v
+			populated = true
+		} else if v := extractJSONFloat(docComparison, "score"); v != nil {
+			scores.DocumentInSelfieScore = v
+			populated = true
+		}
+		if v := extractJSONBool(face, "document_in_selfie_match"); v != nil {
+			scores.DocumentInSelfieMatch = v
+			populated = true
+		}
+
+		business := nestedJSONMap(face, "business_docs")
+		if v := extractJSONString(face, "business_decision", "business_docs_decision"); v != nil {
+			scores.BusinessDecision = v
+			populated = true
+		} else if v := extractJSONString(business, "decision"); v != nil {
+			scores.BusinessDecision = v
+			populated = true
+		}
+		if v := extractJSONFloat(face, "business_docs_score"); v != nil {
+			scores.BusinessDocsScore = v
+			populated = true
+		} else if v := extractJSONFloat(business, "score"); v != nil {
+			scores.BusinessDocsScore = v
+			populated = true
+		}
+		if v := extractJSONString(business, "reason"); v != nil {
+			scores.BusinessDocsReason = v
+			populated = true
+		}
+		if v := extractJSONStringSlice(business, "signals"); v != nil {
+			scores.BusinessDocsSignals = v
 			populated = true
 		}
 	}
@@ -485,9 +584,10 @@ func (c *VerificationController) AdminGetAutoEligibleHandler(ctx context.Context
 		return nil, huma.Error500InternalServerError(err.Error())
 	}
 
+	docsByRecord, _ := c.service.GetDocumentsForRecords(records)
 	items := make([]kycdto.VerificationQueueItem, 0, len(records))
 	for i := range records {
-		docs, _ := c.service.GetRecordDocuments(records[i].ID.String())
+		docs := docsByRecord[records[i].ID.String()]
 		items = append(items, buildVerificationQueueItem(&records[i], docs))
 	}
 
@@ -511,9 +611,10 @@ func (c *VerificationController) AdminGetManualReviewHandler(ctx context.Context
 		return nil, huma.Error500InternalServerError(err.Error())
 	}
 
+	docsByRecord, _ := c.service.GetDocumentsForRecords(records)
 	items := make([]kycdto.VerificationQueueItem, 0, len(records))
 	for i := range records {
-		docs, _ := c.service.GetRecordDocuments(records[i].ID.String())
+		docs := docsByRecord[records[i].ID.String()]
 		items = append(items, buildVerificationQueueItem(&records[i], docs))
 	}
 
@@ -584,13 +685,14 @@ func (c *VerificationController) AdminBulkApproveHandler(ctx context.Context, in
 		return nil, huma.Error400BadRequest("verification_ids must not be empty")
 	}
 
-	if err := c.service.AdminBulkApprove(input.Body.VerificationIDs, adminID); err != nil {
+	approvedCount, err := c.service.AdminBulkApprove(input.Body.VerificationIDs, adminID)
+	if err != nil {
 		return nil, mapAdminPipelineError(err)
 	}
 
 	return &kycdto.AdminBulkApproveOutput{
 		Body: kycdto.BulkApproveResponse{
-			ApprovedCount: len(input.Body.VerificationIDs),
+			ApprovedCount: approvedCount,
 			Message:       "Verifications approved successfully",
 		},
 	}, nil
@@ -617,8 +719,12 @@ func (c *VerificationController) AdminManualActionHandler(ctx context.Context, i
 		return nil, mapAdminPipelineError(err)
 	}
 
+	msg := "Verification approved successfully"
+	if action == "REJECT" {
+		msg = "Verification rejected successfully"
+	}
 	return &kycdto.AdminManualActionOutput{
-		Body: kycdto.VerificationMessageResponse{Message: "Verification " + strings.ToLower(action) + "d successfully"},
+		Body: kycdto.VerificationMessageResponse{Message: msg},
 	}, nil
 }
 
