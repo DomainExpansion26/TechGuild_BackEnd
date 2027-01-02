@@ -245,8 +245,13 @@ func (c *SettingsController) RevokeSessionHandler(ctx context.Context, input *pr
 		return nil, huma.Error401Unauthorized(err.Error())
 	}
 
+	currentSessionID, err := utils.GetSessionIDFromHumaContext(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized(err.Error())
+	}
+
 	profileService := profilesvc.NewProfileService(c.cfg)
-	if err := profileService.RevokeSession(userID, input.ID); err != nil {
+	if err := profileService.RevokeSession(userID, currentSessionID, input.ID); err != nil {
 		return nil, mapProfileError(err)
 	}
 	return &profiledto.RevokeSessionOutput{

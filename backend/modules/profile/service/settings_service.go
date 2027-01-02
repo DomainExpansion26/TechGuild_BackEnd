@@ -322,6 +322,7 @@ func (s *ProfileService) GetAccountSettings(userID string) (*profiledto.GetAccou
 	return &profiledto.GetAccountSettingsResponse{
 		Email:         user.Email,
 		EmailVerified: user.EmailVerified,
+		HasPassword:   user.PasswordHash != "",
 	}, nil
 }
 
@@ -722,7 +723,7 @@ func (s *ProfileService) GetSessions(
 	return response, nil
 }
 
-func (s *ProfileService) RevokeSession(userID string, sessionID string) error {
+func (s *ProfileService) RevokeSession(userID string, currentSessionID uuid.UUID, sessionID string) error {
 	_, err := s.userRepo.GetUserByID(userID)
 	if err != nil {
 		return apperrors.ErrUserNotFound
@@ -731,6 +732,10 @@ func (s *ProfileService) RevokeSession(userID string, sessionID string) error {
 	sessionUUID, err := uuid.Parse(sessionID)
 	if err != nil {
 		return apperrors.ErrValidation
+	}
+
+	if sessionUUID == currentSessionID {
+		return fmt.Errorf("%w: cannot revoke your current session, sign out instead", apperrors.ErrForbidden)
 	}
 
 	session, err := s.userRepo.GetSessionByID(sessionUUID)

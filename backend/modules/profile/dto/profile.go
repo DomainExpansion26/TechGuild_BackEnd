@@ -38,34 +38,6 @@ type CreateIndividualProfileRequest struct {
 	TermsConfirmed *bool `json:"terms_confirmed,omitempty" example:"true"`
 }
 
-// CreateIndividualProfileForm is the multipart/form-data body for freelancer
-// profile creation. Avatar and resume are accepted as raw files, uploaded to
-// Cloudinary, and persisted on the newly created profile in one request.
-type CreateIndividualProfileForm struct {
-	Phone             string        `form:"phone" required:"false" maxLength:"20" example:"+919812345678"`
-	DateOfBirth       string        `form:"date_of_birth" required:"false" format:"date" maxLength:"10" example:"1990-01-15"`
-	Gender            string        `form:"gender" required:"false" enum:"male,female,other" example:"female"`
-	CoverURL          string        `form:"cover_url" required:"false" format:"uri" maxLength:"2048" pattern:"^https?://" example:"https://cdn.techguild.in/covers/ananya-iyer.png"`
-	Bio               string        `form:"bio" required:"false" maxLength:"500" example:"Backend engineer with 8 years building Go services for fintech and logistics."`
-	Country           string        `form:"country" required:"false" maxLength:"100" example:"India"`
-	City              string        `form:"city" required:"false" maxLength:"100" example:"Bengaluru"`
-	Headline          string        `form:"headline" required:"false" maxLength:"150" example:"Lead Backend Engineer"`
-	PreferredLanguage string        `form:"preferred_language" required:"false" maxLength:"20" example:"en"`
-	TimeZone          string        `form:"timezone" required:"false" maxLength:"100" example:"Asia/Kolkata"`
-	ExperienceLevel   string        `form:"experience_level" required:"false" enum:"junior,mid,senior,lead" example:"senior"`
-	Availability      string        `form:"availability" required:"false" enum:"full-time,part-time,contract" example:"full-time"`
-	HoursPerWeek      int           `form:"hours_per_week" required:"false" minimum:"1" maximum:"168" example:"40"`
-	Skills            []string      `form:"skills" required:"false" maxItems:"50" maxLength:"100" example:"Go,React,PostgreSQL"`
-	ToolsTechnologies []string      `form:"tools_technologies" required:"false" maxItems:"50" maxLength:"100" example:"Docker,Kubernetes,Git"`
-	ServiceCategories []string      `form:"service_categories" required:"false" maxItems:"50" maxLength:"100" example:"Web Development,Backend Development"`
-	PortfolioURL      string        `form:"portfolio_url" required:"false" format:"uri" maxLength:"255" example:"https://cdn.techguild.in/portfolio/ananya-iyer"`
-	GithubURL         string        `form:"github_url" required:"false" format:"uri" maxLength:"255" example:"https://github.com/ananya-iyer"`
-	LinkedinURL       string        `form:"linkedin_url" required:"true" format:"uri" minLength:"1" maxLength:"255" pattern:"^https?://" example:"https://linkedin.com/in/ananya-iyer"`
-	TermsConfirmed    bool          `form:"terms_confirmed" required:"false" example:"true"`
-	Avatar            huma.FormFile `form:"avatar" required:"false" doc:"Optional profile picture (JPEG, PNG, or WebP; max 2 MiB)"`
-	Resume            huma.FormFile `form:"resume" required:"true" doc:"Resume PDF (max 2 MiB)"`
-}
-
 type UpdateIndividualProfileRequest struct {
 	Phone             *string `json:"phone,omitempty" maxLength:"20" example:"+919812345678"`
 	DateOfBirth       *string `json:"date_of_birth,omitempty" format:"date" maxLength:"10" example:"1990-01-15"`
@@ -251,7 +223,7 @@ type CheckSlugResponse struct {
 // ============================================================
 
 type IndividualProfileInput struct {
-	RawBody huma.MultipartFormFiles[CreateIndividualProfileForm]
+	Body CreateIndividualProfileRequest
 }
 type IndividualProfileOutput struct {
 	Body CreateProfileResponse
