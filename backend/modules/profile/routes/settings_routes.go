@@ -153,6 +153,8 @@ func RegisterSettingsRoutes(api huma.API, c *profilectl.SettingsController) {
 		Path:        "/v1/settings/privacy/export",
 		Tags:        []string{"Common / Settings & Webhooks"},
 		Summary:     "[Common] Export account and profile data",
+		Description: "Deprecated: use POST /v1/profile/export instead.",
+		Deprecated:  true,
 		Middlewares: authMw,
 	}, c.ExportPrivacyDataHandler)
 
