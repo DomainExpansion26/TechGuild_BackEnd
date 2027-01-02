@@ -49,14 +49,7 @@ func NewProfileService(cfg *config.Config) *ProfileService {
 }
 
 // ================= INDIVIDUAL =================
-func (s *ProfileService) CreateIndividualProfile(
-	userID string,
-	req profiledto.CreateIndividualProfileRequest,
-	avatarFile multipart.File,
-	avatarFilename string,
-	resumeFile multipart.File,
-	resumeFilename string,
-) (string, error) {
+func (s *ProfileService) CreateIndividualProfile(userID string, req profiledto.CreateIndividualProfileRequest) (string, error) {
 	user, err := s.userRepo.GetUserByID(userID)
 	if err != nil {
 		return "", apperrors.ErrUserNotFound
@@ -78,39 +71,10 @@ func (s *ProfileService) CreateIndividualProfile(
 	if req.LinkedinURL == "" {
 		return "", fmt.Errorf("%w: linkedin_url is required to create a profile", apperrors.ErrValidation)
 	}
-	if resumeFile == nil {
-		return "", fmt.Errorf("%w: resume file is required to create a profile", apperrors.ErrValidation)
+	req.ResumeURL = strings.TrimSpace(req.ResumeURL)
+	if req.ResumeURL == "" {
+		return "", fmt.Errorf("%w: resume_url is required to create a profile", apperrors.ErrValidation)
 	}
-
-	var uploaded []uploadedProfileAsset
-	rollback := func() {
-		rollbackProfileAssets(uploaded...)
-	}
-
-	if avatarFile != nil {
-		avatarURL, err := cloudinaryUploadImageFunc(avatarFile, avatarFilename)
-		if err != nil {
-			if errors.Is(err, apperrors.ErrInvalidFileType) {
-				return "", fmt.Errorf("%w: %v", apperrors.ErrValidation, err)
-			}
-			log.Printf("CreateIndividualProfile: cloudinary avatar upload failed for user=%s: %v", userID, err)
-			return "", fmt.Errorf("%w: failed to upload avatar", apperrors.ErrInternal)
-		}
-		uploaded = append(uploaded, uploadedProfileAsset{url: avatarURL, resourceType: "image"})
-		req.AvatarURL = &avatarURL
-	}
-
-	resumeURL, err := cloudinaryUploadPDFFunc(resumeFile, resumeFilename)
-	if err != nil {
-		rollback()
-		if errors.Is(err, apperrors.ErrInvalidFileType) {
-			return "", fmt.Errorf("%w: %v", apperrors.ErrValidation, err)
-		}
-		log.Printf("CreateIndividualProfile: cloudinary resume upload failed for user=%s: %v", userID, err)
-		return "", fmt.Errorf("%w: failed to upload resume", apperrors.ErrInternal)
-	}
-	uploaded = append(uploaded, uploadedProfileAsset{url: resumeURL, resourceType: "raw"})
-	req.ResumeURL = resumeURL
 
 	profile := &models.IndividualProfile{UserID: user.ID, ProfileVisibility: "public"}
 	profile.Phone = utils.NormalizeOptionalPhone(req.Phone)
@@ -138,14 +102,12 @@ func (s *ProfileService) CreateIndividualProfile(
 		TermsConfirmed:    req.TermsConfirmed,
 		ResumeURL:         &req.ResumeURL,
 	}); err != nil {
-		rollback()
 		return "", err
 	}
 
 	for attempt := 1; attempt <= maxSlugRetries; attempt++ {
 		slug, err := s.generateUniqueSlug(user.FirstName + " " + user.LastName)
 		if err != nil {
-			rollback()
 			return "", err
 		}
 		profile.PublicUrlSlug = slug
@@ -165,23 +127,19 @@ func (s *ProfileService) CreateIndividualProfile(
 		constraint := utils.GetDuplicateKeyConstraint(err)
 		switch {
 		case constraint == "":
-			rollback()
 			log.Printf("profile save failed for user_id=%s: %v", userID, err)
 			return "", apperrors.ErrInternal
 		case strings.Contains(constraint, "phone"):
-			rollback()
 			return "", fmt.Errorf("%w: phone number already in use", apperrors.ErrValidation)
 		case strings.Contains(constraint, "slug"), strings.Contains(constraint, "public_url"):
 			log.Printf("slug collision for user_id=%s, retrying (attempt %d/%d)", userID, attempt, maxSlugRetries)
 			continue // race condition on slug — retry with a fresh one
 		default:
-			rollback()
 			log.Printf("profile save failed (unhandled constraint %s) for user_id=%s: %v", constraint, userID, err)
 			return "", apperrors.ErrInternal
 		}
 	}
 
-	rollback()
 	return "", fmt.Errorf("%w: unable to create a unique profile URL, please try again", apperrors.ErrValidation)
 }
 
@@ -1413,16 +1371,37 @@ func (s *ProfileService) isSlugTaken(slug string) (bool, error) {
 
 // ================= UPLOAD + SAVE (ATOMIC) =================
 
+// requireIndividualAccount blocks avatar/cover/resume uploads for non-individual
+// accounts; without it a client/agency user pre-profile would get a bare
+// Cloudinary URL from the not-found path in the UploadAndSave* functions.
+func (s *ProfileService) requireIndividualAccount(userID string) error {
+	user, err := s.userRepo.GetUserByID(userID)
+	if err != nil {
+		return apperrors.ErrUserNotFound
+	}
+	if user.AccountType == nil || *user.AccountType != models.AccountTypeIndividual {
+		return apperrors.ErrForbidden
+	}
+	return nil
+}
+
 // UploadAndSaveAvatar uploads to Cloudinary AND persists URL to profile.
 // If DB save fails, newly uploaded Cloudinary file is rolled back.
 // If save succeeds, previous avatar is deleted from Cloudinary (best effort).
 func (s *ProfileService) UploadAndSaveAvatar(userID string, file multipart.File, filename string) (string, error) {
+	if err := s.requireIndividualAccount(userID); err != nil {
+		return "", err
+	}
+
 	profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
+	profileNotFound := false
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", apperrors.ErrProfileNotFound
+			// Pre-profile wizard upload: return URL now; create-profile persists it.
+			profileNotFound = true
+		} else {
+			return "", apperrors.ErrInternal
 		}
-		return "", apperrors.ErrInternal
 	}
 
 	newURL, err := cloudinaryUploadImageFunc(file, filename)
@@ -1432,6 +1411,9 @@ func (s *ProfileService) UploadAndSaveAvatar(userID string, file multipart.File,
 		}
 		log.Printf("UploadAndSaveAvatar: cloudinary upload failed for user=%s: %v", userID, err)
 		return "", fmt.Errorf("%w: failed to upload avatar", apperrors.ErrInternal)
+	}
+	if profileNotFound {
+		return newURL, nil
 	}
 
 	oldURL := profile.AvatarURL
@@ -1457,12 +1439,19 @@ func (s *ProfileService) UploadAndSaveAvatar(userID string, file multipart.File,
 }
 
 func (s *ProfileService) UploadAndSaveCover(userID string, file multipart.File, filename string) (string, error) {
+	if err := s.requireIndividualAccount(userID); err != nil {
+		return "", err
+	}
+
 	profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
+	profileNotFound := false
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", apperrors.ErrProfileNotFound
+			// Pre-profile wizard upload: return URL now; create-profile persists it.
+			profileNotFound = true
+		} else {
+			return "", apperrors.ErrInternal
 		}
-		return "", apperrors.ErrInternal
 	}
 
 	newURL, err := cloudinaryUploadImageFunc(file, filename)
@@ -1472,6 +1461,9 @@ func (s *ProfileService) UploadAndSaveCover(userID string, file multipart.File, 
 		}
 		log.Printf("UploadAndSaveCover: cloudinary upload failed for user=%s: %v", userID, err)
 		return "", fmt.Errorf("%w: failed to upload cover", apperrors.ErrInternal)
+	}
+	if profileNotFound {
+		return newURL, nil
 	}
 
 	oldURL := profile.CoverURL
@@ -1526,10 +1518,11 @@ func (s *ProfileService) UploadAndSaveLogo(userID string, file multipart.File, f
 	case models.AccountTypeAgencyAdmin:
 		profile, err := s.userRepo.GetAgencyProfileByUserID(userID)
 		if err != nil {
-			rollback()
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return "", apperrors.ErrProfileNotFound
+				// Pre-profile wizard upload: return URL now; create-profile persists it.
+				return newURL, nil
 			}
+			rollback()
 			return "", apperrors.ErrInternal
 		}
 		oldURL := profile.LogoURL
@@ -1549,10 +1542,11 @@ func (s *ProfileService) UploadAndSaveLogo(userID string, file multipart.File, f
 	case models.AccountTypeClientAdmin:
 		profile, err := s.userRepo.GetClientProfileByUserID(userID)
 		if err != nil {
-			rollback()
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return "", apperrors.ErrProfileNotFound
+				// Pre-profile wizard upload: return URL now; create-profile persists it.
+				return newURL, nil
 			}
+			rollback()
 			return "", apperrors.ErrInternal
 		}
 		oldURL := profile.LogoURL
@@ -1578,12 +1572,19 @@ func (s *ProfileService) UploadAndSaveLogo(userID string, file multipart.File, f
 // UploadAndSaveResume uploads a PDF to Cloudinary AND persists URL to profile.
 // If DB save fails, newly uploaded file is rolled back.
 func (s *ProfileService) UploadAndSaveResume(userID string, file multipart.File, filename string) (string, error) {
+	if err := s.requireIndividualAccount(userID); err != nil {
+		return "", err
+	}
+
 	profile, err := s.userRepo.GetIndividualProfileByUserID(userID)
+	profileNotFound := false
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", apperrors.ErrProfileNotFound
+			// Pre-profile wizard upload: return URL now; create-profile persists it (resume_url is required there).
+			profileNotFound = true
+		} else {
+			return "", apperrors.ErrInternal
 		}
-		return "", apperrors.ErrInternal
 	}
 
 	newURL, err := cloudinaryUploadPDFFunc(file, filename)
@@ -1593,6 +1594,9 @@ func (s *ProfileService) UploadAndSaveResume(userID string, file multipart.File,
 		}
 		log.Printf("UploadAndSaveResume: cloudinary upload failed for user=%s: %v", userID, err)
 		return "", fmt.Errorf("%w: failed to upload resume", apperrors.ErrInternal)
+	}
+	if profileNotFound {
+		return newURL, nil
 	}
 
 	oldURL := profile.ResumeURL

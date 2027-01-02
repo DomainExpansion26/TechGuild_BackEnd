@@ -11,6 +11,7 @@ type GetAccountSettingsOutput struct {
 type GetAccountSettingsResponse struct {
 	Email         string `json:"email" example:"aarav.sharma@example.in"`
 	EmailVerified bool   `json:"email_verified" example:"true"`
+	HasPassword   bool   `json:"has_password" example:"true" doc:"False for OAuth-only accounts; sensitive actions then skip password re-auth."`
 }
 
 type GetPrivacySettingsInput struct{}
@@ -104,7 +105,7 @@ type DeactivateAccountInput struct {
 }
 
 type DeactivateAccountRequest struct {
-	Password     string `json:"password" required:"true" minLength:"1" maxLength:"72" example:"Pune@2026x"`
+	Password     string `json:"password,omitempty" maxLength:"72" example:"Pune@2026x" doc:"Required for password accounts; omit for OAuth-only accounts."`
 	Confirmation bool   `json:"confirmation" required:"true" example:"true"`
 }
 
@@ -113,7 +114,7 @@ type DeactivateAccountOutput struct {
 }
 
 type DeleteAccountRequest struct {
-	Password string `json:"password" required:"true" minLength:"1" maxLength:"72" example:"Pune@2026x"`
+	Password string `json:"password,omitempty" maxLength:"72" example:"Pune@2026x" doc:"Required for password accounts; omit for OAuth-only accounts."`
 }
 
 type DeleteAccountInput struct {

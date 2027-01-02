@@ -164,43 +164,22 @@ func validIndividualCreateRequest() profiledto.CreateIndividualProfileRequest {
 	}
 }
 
-func TestCreateIndividualProfile_UploadsFilesAndPersistsProfile(t *testing.T) {
+func TestCreateIndividualProfile_PersistsProfile(t *testing.T) {
 	setupIndividualCreateTestDB(t)
-
-	var imageName, pdfName string
-	deletes := stubCreateCloudinaryUploads(t,
-		func(_ multipart.File, filename string) (string, error) {
-			imageName = filename
-			return "https://res.cloudinary.com/demo/image/upload/v1/avatars/kash-avatar", nil
-		},
-		func(_ multipart.File, filename string) (string, error) {
-			pdfName = filename
-			return "https://res.cloudinary.com/demo/raw/upload/v1/resumes/kash-resume", nil
-		},
-	)
 
 	user := seedCreateTestUser(t, "Kash", "Ek")
 	svc := NewProfileService(&config.Config{})
 
-	slug, err := svc.CreateIndividualProfile(
-		user.ID.String(),
-		validIndividualCreateRequest(),
-		testUploadFile(t),
-		"avatar-id",
-		testUploadFile(t),
-		"resume-id",
-	)
+	req := validIndividualCreateRequest()
+	req.AvatarURL = utils.Ptr("https://res.cloudinary.com/demo/image/upload/v1/avatars/kash-avatar")
+	req.ResumeURL = "https://res.cloudinary.com/demo/raw/upload/v1/resumes/kash-resume"
+
+	slug, err := svc.CreateIndividualProfile(user.ID.String(), req)
 	if err != nil {
 		t.Fatalf("CreateIndividualProfile() error = %v", err)
 	}
 	if slug != "kash-ek" {
 		t.Fatalf("slug = %q, want kash-ek", slug)
-	}
-	if imageName != "avatar-id" || pdfName != "resume-id" {
-		t.Fatalf("upload filenames = (%q, %q), want (avatar-id, resume-id)", imageName, pdfName)
-	}
-	if len(*deletes) != 0 {
-		t.Fatalf("unexpected Cloudinary rollback deletes: %+v", *deletes)
 	}
 
 	profile, err := svc.userRepo.GetIndividualProfileByUserID(user.ID.String())
@@ -237,112 +216,11 @@ func TestCreateIndividualProfile_UploadsFilesAndPersistsProfile(t *testing.T) {
 	if !profile.TermsConfirmed {
 		t.Error("TermsConfirmed = false, want true")
 	}
-}
 
-func TestCreateIndividualProfile_RollsBackAvatarWhenResumeUploadFails(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		uploadErr error
-		wantErrIs error
-	}{
-		{
-			name:      "invalid resume type maps to validation error",
-			uploadErr: fmt.Errorf("%w: expected application/pdf", apperrors.ErrInvalidFileType),
-			wantErrIs: apperrors.ErrValidation,
-		},
-		{
-			name:      "cloudinary failure maps to internal error",
-			uploadErr: errors.New("cloudinary unavailable"),
-			wantErrIs: apperrors.ErrInternal,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			setupIndividualCreateTestDB(t)
-			deletes := stubCreateCloudinaryUploads(t,
-				func(multipart.File, string) (string, error) {
-					return "https://res.cloudinary.com/demo/image/upload/v1/avatars/kash-avatar", nil
-				},
-				func(multipart.File, string) (string, error) {
-					return "", tc.uploadErr
-				},
-			)
-
-			user := seedCreateTestUser(t, "Kash", "Ek")
-			svc := NewProfileService(&config.Config{})
-			_, err := svc.CreateIndividualProfile(
-				user.ID.String(),
-				validIndividualCreateRequest(),
-				testUploadFile(t),
-				"avatar-id",
-				testUploadFile(t),
-				"resume-id",
-			)
-			if !errors.Is(err, tc.wantErrIs) {
-				t.Fatalf("error = %v, want errors.Is(%v)", err, tc.wantErrIs)
-			}
-			assertDeleteRecorded(t, *deletes, "avatars/kash-avatar", "image")
-			if len(*deletes) != 1 {
-				t.Fatalf("deletes = %+v, want only the avatar rollback", *deletes)
-			}
-			var count int64
-			if err := postgres.DB.Model(&models.IndividualProfile{}).Where("user_id = ?", user.ID).Count(&count).Error; err != nil {
-				t.Fatalf("count profiles: %v", err)
-			}
-			if count != 0 {
-				t.Fatalf("profile rows = %d, want 0 after failed create", count)
-			}
-		})
-	}
-}
-
-func TestCreateIndividualProfile_RollsBackFilesWhenDBSaveFails(t *testing.T) {
-	setupIndividualCreateTestDB(t)
-
-	deletes := stubCreateCloudinaryUploads(t,
-		func(multipart.File, string) (string, error) {
-			return "https://res.cloudinary.com/demo/image/upload/v1/avatars/kash-avatar", nil
-		},
-		func(multipart.File, string) (string, error) {
-			return "https://res.cloudinary.com/demo/raw/upload/v1/resumes/kash-resume", nil
-		},
-	)
-
-	otherUser := seedCreateTestUser(t, "Other", "User")
-	otherProfile := models.IndividualProfile{
-		UserID:            otherUser.ID,
-		Phone:             utils.Ptr("+919812345678"),
-		PublicUrlSlug:     "other-user",
-		ProfileVisibility: "public",
-	}
-	if err := postgres.DB.Create(&otherProfile).Error; err != nil {
-		t.Fatalf("seed conflicting profile: %v", err)
-	}
-
-	user := seedCreateTestUser(t, "Kash", "Ek")
-	svc := NewProfileService(&config.Config{})
-	_, err := svc.CreateIndividualProfile(
-		user.ID.String(),
-		validIndividualCreateRequest(),
-		testUploadFile(t),
-		"avatar-id",
-		testUploadFile(t),
-		"resume-id",
-	)
-	if !errors.Is(err, apperrors.ErrInternal) {
-		t.Fatalf("error = %v, want internal error", err)
-	}
-	assertDeleteRecorded(t, *deletes, "avatars/kash-avatar", "image")
-	assertDeleteRecorded(t, *deletes, "resumes/kash-resume", "raw")
-	if len(*deletes) != 2 {
-		t.Fatalf("deletes = %+v, want avatar and resume rollback", *deletes)
-	}
-
-	var count int64
-	if err := postgres.DB.Model(&models.IndividualProfile{}).Where("user_id = ?", user.ID).Count(&count).Error; err != nil {
-		t.Fatalf("count profiles: %v", err)
-	}
-	if count != 0 {
-		t.Fatalf("profile rows = %d, want 0 after failed create", count)
+	// Missing resume_url must be rejected.
+	noResumeUser := seedCreateTestUser(t, "No", "Resume")
+	if _, err := svc.CreateIndividualProfile(noResumeUser.ID.String(), validIndividualCreateRequest()); !errors.Is(err, apperrors.ErrValidation) {
+		t.Fatalf("missing resume_url: err = %v, want ErrValidation", err)
 	}
 }
 
