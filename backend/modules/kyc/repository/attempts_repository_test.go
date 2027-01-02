@@ -291,3 +291,66 @@ func TestReserve_TransactionScoped(t *testing.T) {
 		t.Fatalf("expected attempts rolled back to 0 rows, got %d", attempts)
 	}
 }
+
+func TestReserve_IsolatedActionBuckets(t *testing.T) {
+	setupAttemptsTestDB(t)
+	repo := NewAttemptsRepository()
+	ctx := context.Background()
+	userID := uuid.New()
+
+	draftLimits := RateLimits{UserHourly: 30, UserDaily: 100, IPHourly: 90, IPDaily: 300}
+	uploadLimits := RateLimits{UserHourly: 20, UserDaily: 60, IPHourly: 60, IPDaily: 150}
+	submitLimits := RateLimits{UserHourly: 3, UserDaily: 10, IPHourly: 10, IPDaily: 30}
+
+	steps := []struct {
+		action models.VerificationAttemptAction
+		reqID  string
+		limits RateLimits
+	}{
+		{models.AttemptActionUpdateIndividual, "r-ind", draftLimits},
+		{models.AttemptActionUpdateBusiness, "r-biz", draftLimits},
+		{models.AttemptActionUpdateBank, "r-bank", draftLimits},
+		{models.AttemptActionUpload, "r-upl-1", uploadLimits},
+		{models.AttemptActionUpload, "r-upl-2", uploadLimits},
+		{models.AttemptActionSubmit, "r-sub-1", submitLimits},
+	}
+
+	for _, s := range steps {
+		if err := postgres.DB.Transaction(func(tx *gorm.DB) error {
+			return repo.ReserveAttempt(ctx, tx, ReserveAttemptRequest{
+				UserID:    userID,
+				Action:    s.action,
+				IPHash:    "ip-hash-1",
+				RequestID: s.reqID,
+				Limits:    s.limits,
+			})
+		}); err != nil {
+			t.Fatalf("action %s (%s) unexpectedly failed: %v", s.action, s.reqID, err)
+		}
+	}
+
+	// Releasing a failed upload must decrement only the upload bucket, not submit.
+	if err := repo.MarkFailed(ctx, "r-upl-2"); err != nil {
+		t.Fatalf("MarkFailed upload: %v", err)
+	}
+
+	var submitCount, uploadCount int64
+	if err := postgres.DB.Raw(
+		"SELECT count FROM kyc_attempt_counters WHERE subject_type = 'user' AND subject_hash = ? AND window_kind = 'hour'",
+		userID.String(),
+	).Scan(&submitCount).Error; err != nil {
+		t.Fatalf("read submit counter: %v", err)
+	}
+	if err := postgres.DB.Raw(
+		"SELECT count FROM kyc_attempt_counters WHERE subject_type = 'u_upl' AND subject_hash = ? AND window_kind = 'hour'",
+		userID.String(),
+	).Scan(&uploadCount).Error; err != nil {
+		t.Fatalf("read upload counter: %v", err)
+	}
+	if submitCount != 1 {
+		t.Fatalf("expected submit hourly count 1, got %d", submitCount)
+	}
+	if uploadCount != 1 {
+		t.Fatalf("expected upload hourly count 1 after release, got %d", uploadCount)
+	}
+}

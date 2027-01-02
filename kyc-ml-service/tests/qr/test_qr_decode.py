@@ -18,12 +18,17 @@ def _encode_qr_png(text: str) -> bytes:
     """Encode ``text`` as a QR PNG using whatever encoder is available."""
     image: Image.Image | None = None
 
-    try:  # Preferred when OpenCV is installed.
-        import cv2
+    try:  # Preferred: required dependency and handles large numeric payloads.
+        import zxingcpp
 
-        encoder = cv2.QRCodeEncoder.create()
-        array = encoder.encode(text)
-        image = Image.fromarray(array)
+        barcode = zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.QRCode)
+        bitmap = zxingcpp.write_barcode_to_image(
+            barcode, scale=4, add_quiet_zones=True
+        )
+        height, width = bitmap.shape
+        image = Image.frombytes(
+            "L", (width, height), memoryview(bitmap).tobytes()
+        )
     except Exception:  # noqa: BLE001 - try the next encoder
         image = None
 
@@ -40,18 +45,11 @@ def _encode_qr_png(text: str) -> bytes:
 
     if image is None:
         try:
-            import zxingcpp
+            import cv2
 
-            barcode = zxingcpp.create_barcode(
-                text, zxingcpp.BarcodeFormat.QRCode
-            )
-            bitmap = zxingcpp.write_barcode_to_image(
-                barcode, scale=4, add_quiet_zones=True
-            )
-            height, width = bitmap.shape
-            image = Image.frombytes(
-                "L", (width, height), memoryview(bitmap).tobytes()
-            )
+            encoder = cv2.QRCodeEncoder.create()
+            array = encoder.encode(text)
+            image = Image.fromarray(array)
         except Exception:  # noqa: BLE001 - no encoder available
             image = None
 

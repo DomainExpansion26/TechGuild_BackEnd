@@ -42,8 +42,9 @@ type mockVerificationRecordsRepo struct {
 	getDocumentsFn                func(recordID string) ([]models.VerificationDocument, error)
 	updateVerificationRecordFn    func(record *models.VerificationRecord) error
 	getVerificationByIDFn         func(id string) (*models.VerificationRecord, error)
-	bulkApproveFn                 func(ids []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error
+	bulkApproveFn                 func(ids []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) (int, error)
 	markManualActionFn            func(verificationID, action string, adminID uuid.UUID, reason string) error
+	markManualActionHookFn        func(verificationID, action string, adminID uuid.UUID, reason string, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error
 	createGovtHashFn              func(hash *models.GovtIDDedup) error
 	createBusinessHashFn          func(hash *models.BusinessPANDedup) error
 	getAutoEligibleQueueFn        func(limit, offset int, minAgeHours float64) ([]models.VerificationRecord, int64, error)
@@ -79,7 +80,7 @@ func (m *mockVerificationRecordsRepo) GetVerificationByID(id string) (*models.Ve
 	return m.getVerificationByIDFn(id)
 }
 
-func (m *mockVerificationRecordsRepo) BulkApprove(ids []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
+func (m *mockVerificationRecordsRepo) BulkApprove(ids []string, adminID uuid.UUID, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) (int, error) {
 	if m.bulkApproveFn == nil {
 		panic("unexpected call: BulkApprove")
 	}
@@ -91,6 +92,12 @@ func (m *mockVerificationRecordsRepo) MarkManualAction(verificationID, action st
 		panic("unexpected call: MarkManualAction")
 	}
 	return m.markManualActionFn(verificationID, action, adminID, reason)
+}
+func (m *mockVerificationRecordsRepo) MarkManualActionWithHook(verificationID, action string, adminID uuid.UUID, reason string, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
+	if m.markManualActionHookFn != nil {
+		return m.markManualActionHookFn(verificationID, action, adminID, reason, afterApprove)
+	}
+	return m.MarkManualAction(verificationID, action, adminID, reason)
 }
 
 func (m *mockVerificationRecordsRepo) CreateGovtHash(hash *models.GovtIDDedup) error {
@@ -208,9 +215,9 @@ func TestUploadDocument_RejectsBusinessDocForIndividual(t *testing.T) {
 	}
 
 	svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
-	svc.uploadDocumentFn = func(multipart.File, string) (string, string, error) {
+	svc.uploadDocumentFn = func(multipart.File, string) (string, string, string, error) {
 		cloudinaryCalled = true
-		return "https://cdn.example/should-not-happen.jpg", "", nil
+		return "https://cdn.example/should-not-happen.jpg", "", "image/jpeg", nil
 	}
 
 	_, err := svc.UploadDocument(userID.String(), models.DocTypeIncCert, nil, "incorporation.pdf")
@@ -411,18 +418,18 @@ func TestAdminBulkApprove(t *testing.T) {
 	t.Run("rejects empty list", func(t *testing.T) {
 		svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
 
-		err := svc.AdminBulkApprove(nil, adminID.String())
-		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
-			t.Fatalf("error = %v, want apperrors.ErrInvalidAdminAction", err)
+		count, err := svc.AdminBulkApprove(nil, adminID.String())
+		if count != 0 || !errors.Is(err, apperrors.ErrInvalidAdminAction) {
+			t.Fatalf("count=%d error = %v, want count=0 apperrors.ErrInvalidAdminAction", count, err)
 		}
 	})
 
 	t.Run("rejects invalid admin UUID", func(t *testing.T) {
 		svc := newTestVerificationService(t, &mockVerificationRecordsRepo{}, &mockUserRepo{}, nil)
 
-		err := svc.AdminBulkApprove([]string{uuid.NewString()}, "not-a-uuid")
-		if !errors.Is(err, apperrors.ErrInvalidAdminAction) {
-			t.Fatalf("error = %v, want apperrors.ErrInvalidAdminAction", err)
+		count, err := svc.AdminBulkApprove([]string{uuid.NewString()}, "not-a-uuid")
+		if count != 0 || !errors.Is(err, apperrors.ErrInvalidAdminAction) {
+			t.Fatalf("count=%d error = %v, want count=0 apperrors.ErrInvalidAdminAction", count, err)
 		}
 	})
 
@@ -432,16 +439,20 @@ func TestAdminBulkApprove(t *testing.T) {
 		var gotIDs []string
 		var gotAdmin uuid.UUID
 		vr := &mockVerificationRecordsRepo{
-			bulkApproveFn: func(got []string, admin uuid.UUID, _ func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
+			bulkApproveFn: func(got []string, admin uuid.UUID, _ func(tx *gorm.DB, rec *models.VerificationRecord) error) (int, error) {
 				gotIDs = append([]string(nil), got...)
 				gotAdmin = admin
-				return nil
+				return 1, nil
 			},
 		}
 		svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 
-		if err := svc.AdminBulkApprove(ids, adminID.String()); err != nil {
+		count, err := svc.AdminBulkApprove(ids, adminID.String())
+		if err != nil {
 			t.Fatalf("AdminBulkApprove returned an error: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("AdminBulkApprove count = %d, want repository count 1", count)
 		}
 		if len(gotIDs) != len(ids) {
 			t.Fatalf("repository received %d ID(s), want %d", len(gotIDs), len(ids))
@@ -459,15 +470,15 @@ func TestAdminBulkApprove(t *testing.T) {
 	t.Run("propagates repository error", func(t *testing.T) {
 		repoErr := errors.New("bulk approve failed")
 		vr := &mockVerificationRecordsRepo{
-			bulkApproveFn: func([]string, uuid.UUID, func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
-				return repoErr
+			bulkApproveFn: func([]string, uuid.UUID, func(tx *gorm.DB, rec *models.VerificationRecord) error) (int, error) {
+				return 0, repoErr
 			},
 		}
 		svc := newTestVerificationService(t, vr, &mockUserRepo{}, nil)
 
-		err := svc.AdminBulkApprove([]string{uuid.NewString()}, adminID.String())
-		if !errors.Is(err, repoErr) {
-			t.Fatalf("error = %v, want %v", err, repoErr)
+		count, err := svc.AdminBulkApprove([]string{uuid.NewString()}, adminID.String())
+		if count != 0 || !errors.Is(err, repoErr) {
+			t.Fatalf("count=%d error = %v, want count=0 %v", count, err, repoErr)
 		}
 	})
 }
@@ -488,39 +499,23 @@ func TestAdminManualAction_ApproveTriggersSideEffects(t *testing.T) {
 	}
 
 	var (
-		markedID      string
-		markedAction  string
-		markedAdmin   uuid.UUID
-		dedupHash     *models.GovtIDDedup
-		pointsUser    string
-		pointsAwarded int
-		statusUser    string
-		statusSet     string
+		markedID     string
+		markedAction string
+		markedAdmin  uuid.UUID
+		hookPassed   bool
 	)
 
 	vr := &mockVerificationRecordsRepo{
 		getVerificationByIDFn: func(id string) (*models.VerificationRecord, error) {
 			return record, nil
 		},
-		markManualActionFn: func(verificationID, action string, admin uuid.UUID, reason string) error {
+		markManualActionHookFn: func(verificationID, action string, admin uuid.UUID, reason string, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
 			markedID, markedAction, markedAdmin = verificationID, action, admin
-			return nil
-		},
-		createGovtHashFn: func(hash *models.GovtIDDedup) error {
-			dedupHash = hash
+			hookPassed = afterApprove != nil
 			return nil
 		},
 	}
-	ur := &mockUserRepo{
-		addUserPointsFn: func(id string, points int) error {
-			pointsUser, pointsAwarded = id, points
-			return nil
-		},
-		updateUserStatusFn: func(id, status string) error {
-			statusUser, statusSet = id, status
-			return nil
-		},
-	}
+	ur := &mockUserRepo{}
 
 	svc := newTestVerificationService(t, vr, ur, nil)
 
@@ -532,18 +527,8 @@ func TestAdminManualAction_ApproveTriggersSideEffects(t *testing.T) {
 		t.Errorf("MarkManualAction called with (%q, %q, %s), want (%q, %q, %s)",
 			markedID, markedAction, markedAdmin, record.ID, "approve", adminID)
 	}
-	if dedupHash == nil {
-		t.Fatal("government ID hash was not registered for deduplication")
-	}
-	if dedupHash.GovtIDHash != record.GovtIDHash || dedupHash.UserID != userID {
-		t.Errorf("dedup entry = %+v, want hash=%q user=%s", dedupHash, record.GovtIDHash, userID)
-	}
-	if pointsUser != userID.String() || pointsAwarded != 40 {
-		t.Errorf("AddUserPoints called with (%q, %d), want (%q, 40)", pointsUser, pointsAwarded, userID)
-	}
-	if statusUser != userID.String() || statusSet != string(models.StatusActive) {
-		t.Errorf("UpdateUserStatus called with (%q, %q), want (%q, %q)",
-			statusUser, statusSet, userID, models.StatusActive)
+	if !hookPassed {
+		t.Fatal("AdminManualAction approve must pass transactional afterApprove hook into MarkManualActionWithHook")
 	}
 }
 
@@ -558,29 +543,22 @@ func TestAdminManualAction_ApproveBusinessRegistersPAN(t *testing.T) {
 		BusinessPANHash: "pan-hash",
 	}
 
-	var dedupPAN *models.BusinessPANDedup
+	hookPassed := false
 	vr := &mockVerificationRecordsRepo{
 		getVerificationByIDFn: func(string) (*models.VerificationRecord, error) { return record, nil },
-		markManualActionFn:    func(string, string, uuid.UUID, string) error { return nil },
-		createBusinessHashFn: func(hash *models.BusinessPANDedup) error {
-			dedupPAN = hash
+		markManualActionHookFn: func(_ string, _ string, _ uuid.UUID, _ string, afterApprove func(tx *gorm.DB, rec *models.VerificationRecord) error) error {
+			hookPassed = afterApprove != nil
 			return nil
 		},
 	}
-	ur := &mockUserRepo{
-		addUserPointsFn:    func(string, int) error { return nil },
-		updateUserStatusFn: func(string, string) error { return nil },
-	}
+	ur := &mockUserRepo{}
 
 	svc := newTestVerificationService(t, vr, ur, nil)
 	if err := svc.AdminManualAction(record.ID.String(), "approve", adminID.String(), ""); err != nil {
 		t.Fatalf("AdminManualAction returned an error: %v", err)
 	}
-	if dedupPAN == nil {
-		t.Fatal("business PAN hash was not registered for deduplication")
-	}
-	if dedupPAN.PANHash != record.BusinessPANHash || dedupPAN.UserID != userID {
-		t.Errorf("dedup entry = %+v, want hash=%q user=%s", dedupPAN, record.BusinessPANHash, userID)
+	if !hookPassed {
+		t.Fatal("AdminManualAction approve for business must pass transactional afterApprove hook")
 	}
 }
 

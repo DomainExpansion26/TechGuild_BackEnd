@@ -26,9 +26,13 @@ try:
 except ImportError:
     HAS_ORT = False
 
+from app.config import settings
+
 CARD_WIDTH = 1000
 CARD_HEIGHT = 630
-MODEL_PATH = "/app/models/yolov8_doc.onnx"
+MODEL_PATH = os.path.join(getattr(settings, "model_dir", "/app/models") or "/app/models", "yolov8_doc.onnx")
+YOLO_MIN_CONFIDENCE = 0.35
+YOLO_MIN_AREA_RATIO = 0.03
 
 STRATEGY_CARD_EXTRACTED = "yolo_card_extracted"
 STRATEGY_FULL_IMAGE = "full_image"
@@ -90,21 +94,31 @@ def detect_card_region_yolo(image: Any) -> Any:
             confidence = max_scores[best_idx]
             xc, yc, w, h = output[best_idx, :4]
 
-        if confidence < 0.15: 
+        if confidence < YOLO_MIN_CONFIDENCE:
             return None
-            
+
         x1 = max(0, (xc - w/2) * (w_orig / 640.0))
         y1 = max(0, (yc - h/2) * (h_orig / 640.0))
         x2 = min(w_orig, (xc + w/2) * (w_orig / 640.0))
         y2 = min(h_orig, (yc + h/2) * (h_orig / 640.0))
-        
+        box_w = x2 - x1
+        box_h = y2 - y1
+        if box_w <= 0 or box_h <= 0:
+            return None
+        if (box_w * box_h) < (YOLO_MIN_AREA_RATIO * w_orig * h_orig):
+            return None
+        aspect = max(box_w, box_h) / max(1.0, min(box_w, box_h))
+        if aspect > 4.0:
+            return None
+
         pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
         points = _order_points(pts)
-        
+
         destination = np.float32([[0, 0], [CARD_WIDTH, 0], [CARD_WIDTH, CARD_HEIGHT], [0, CARD_HEIGHT]])
         matrix = cv2.getPerspectiveTransform(points, destination)
         return cv2.warpPerspective(image, matrix, (CARD_WIDTH, CARD_HEIGHT))
-    except Exception:
+    except Exception as exc:
+        logger.warning("YOLO card detection failed: %s", exc)
         return None
 
 def enhance_document(image: Any) -> Any:
@@ -126,10 +140,6 @@ def preprocess_selfie_image(image: Any) -> dict[str, Any]:
         if not (HAS_CV2 and HAS_NUMPY):
             return _result([image], STRATEGY_FULL_IMAGE, False)
 
-        card = detect_card_region_yolo(image)
-        if card is not None:
-            return _result([enhance_document(card)], STRATEGY_CARD_EXTRACTED, True)
-
         h, w = image.shape[:2]
         bottom_crop = image[int(h*0.4):h, :]
         enhanced_bottom = enhance_document(bottom_crop)
@@ -140,8 +150,12 @@ def preprocess_selfie_image(image: Any) -> dict[str, Any]:
         bottom_180 = cv2.rotate(enhanced_bottom, cv2.ROTATE_180)
         bottom_flip = cv2.flip(enhanced_bottom, 1)
 
-        images_to_try = [enhanced_full, enhanced_bottom, img_180, img_flip, bottom_180, bottom_flip]
-        return _result(images_to_try, STRATEGY_ROTATED, False)
+        fallback_images = [enhanced_full, enhanced_bottom, img_180, img_flip, bottom_180, bottom_flip]
+        card = detect_card_region_yolo(image)
+        if card is not None:
+            return _result([enhance_document(card), *fallback_images], STRATEGY_CARD_EXTRACTED, True)
+
+        return _result(fallback_images, STRATEGY_ROTATED, False)
     except Exception:
         return _result([image], STRATEGY_FULL_IMAGE, False)
 

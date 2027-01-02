@@ -382,7 +382,7 @@ def test_parse_job_payload_from_dict_normalizes_fields():
     job = worker.parse_job_payload(
         {
             "job_id": 123,
-            "verification_id": "  vid-1  ",
+            "verification_id": "  11111111-1111-4111-8111-111111111111  ",
             "user_id": None,
             "documents": [
                 {"type": "SELFIE", "url": "https://cdn.example/s.jpg"},
@@ -393,7 +393,7 @@ def test_parse_job_payload_from_dict_normalizes_fields():
     )
 
     assert job["job_id"] == "123"
-    assert job["verification_id"] == "vid-1"
+    assert job["verification_id"] == "11111111-1111-4111-8111-111111111111"
     assert job["user_id"] == ""
     assert job["type"] == ""
     assert job["documents"] == [
@@ -583,7 +583,8 @@ def test_handle_message_without_payload_is_not_processed_or_acked(monkeypatch):
     consumer._handle_message(("3-0", {"unexpected": "value"}))
 
     assert called is False
-    assert fake_redis.acked == []
+    # Poison messages missing payload are acknowledged so they cannot loop forever.
+    assert fake_redis.acked == [(worker.settings.kyc_stream, worker.settings.kyc_consumer_group, "3-0")]
 
 
 # ---------------------------------------------------------------------------
@@ -1061,3 +1062,246 @@ def test_face_disabled_not_auto_rejected(monkeypatch):
     assert raw == worker.PRIORITY_MANUAL_REVIEW
     assert raw != worker.PRIORITY_AUTO_REJECT
     assert effective == worker.PRIORITY_MANUAL_REVIEW
+
+
+# ---------------------------------------------------------------------------
+# Consumer identity / stale pending reclaim / SSRF pinning / DB pool
+# ---------------------------------------------------------------------------
+
+
+def test_consumer_name_defaults_to_stable_hostname(monkeypatch):
+    monkeypatch.setattr(
+        worker,
+        "settings",
+        dataclasses.replace(worker.settings, kyc_consumer_name=""),
+    )
+    monkeypatch.setattr(worker.socket, "gethostname", lambda: "worker-host-1")
+
+    consumer = worker.KYCWorker(model_loader=worker.ModelLoader())
+
+    assert consumer.consumer_name == "worker-host-1"
+
+
+def test_consumer_name_env_override_wins(monkeypatch):
+    monkeypatch.setattr(
+        worker,
+        "settings",
+        dataclasses.replace(worker.settings, kyc_consumer_name="custom-consumer"),
+    )
+
+    consumer = worker.KYCWorker(model_loader=worker.ModelLoader())
+
+    assert consumer.consumer_name == "custom-consumer"
+
+
+def test_claim_stale_pending_uses_xautoclaim_and_handles_messages(monkeypatch):
+    monkeypatch.setattr(
+        worker,
+        "settings",
+        dataclasses.replace(
+            worker.settings,
+            kyc_pending_claim_idle_ms=1234,
+            kyc_batch_size=10,
+        ),
+    )
+
+    class _ClaimRedis:
+        def __init__(self):
+            self.calls = []
+            self.acked = []
+
+        def xautoclaim(self, **kwargs):
+            self.calls.append(kwargs)
+            return (
+                "0-0",
+                [("9-0", {"payload": json.dumps(GOOD_PAYLOAD)})],
+                [],
+            )
+
+        def xack(self, stream, group, message_id):
+            self.acked.append((stream, group, message_id))
+            return 1
+
+    fake_redis = _ClaimRedis()
+    consumer = worker.KYCWorker(model_loader=worker.ModelLoader())
+    consumer._redis_client = fake_redis
+    captured: dict[str, object] = {}
+
+    def fake_process_job(payload, model_loader):
+        captured["payload"] = payload
+        return {
+            "verification_id": GOOD_PAYLOAD["verification_id"],
+            "review_priority": worker.PRIORITY_AUTO_ELIGIBLE,
+        }
+
+    monkeypatch.setattr(worker, "process_job", fake_process_job)
+
+    consumer._claim_stale_pending()
+
+    assert fake_redis.calls
+    assert fake_redis.calls[0]["min_idle_time"] == 1234
+    assert fake_redis.calls[0]["consumername"] == consumer.consumer_name
+    assert captured["payload"] == json.dumps(GOOD_PAYLOAD)
+    assert fake_redis.acked == [
+        (
+            worker.settings.kyc_stream,
+            worker.settings.kyc_consumer_group,
+            "9-0",
+        )
+    ]
+
+
+def test_resolve_http_target_rejects_private_ip(monkeypatch):
+    monkeypatch.setattr(
+        worker.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("10.0.0.5", 80))],
+    )
+
+    with pytest.raises(worker.ImageFetchError, match="blocked non-public IP"):
+        worker._resolve_http_target("http://cdn.example/doc.jpg")
+
+
+def test_resolve_http_target_pins_public_ip(monkeypatch):
+    monkeypatch.setattr(
+        worker.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+    scheme, host, port, ip = worker._resolve_http_target(
+        "https://cdn.example/doc.jpg"
+    )
+
+    assert (scheme, host, port, ip) == (
+        "https",
+        "cdn.example",
+        443,
+        "93.184.216.34",
+    )
+
+
+def test_pinned_http_connection_connects_to_pinned_ip(monkeypatch):
+    captured = {}
+
+    class _Sock:
+        def settimeout(self, timeout):
+            captured["timeout"] = timeout
+
+    def _fake_create_connection(address, timeout):
+        captured["address"] = address
+        captured["connect_timeout"] = timeout
+        return _Sock()
+
+    monkeypatch.setattr(worker.socket, "create_connection", _fake_create_connection)
+    conn = worker._PinnedHTTPConnection("cdn.example", 80, "93.184.216.34")
+
+    conn.connect()
+
+    assert captured["address"] == ("93.184.216.34", 80)
+
+
+def test_db_connection_borrows_and_returns_pooled_connection(monkeypatch):
+    class _FakeConn:
+        closed = 0
+
+        def __init__(self):
+            self.commits = 0
+            self.rollbacks = 0
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    class _FakePool:
+        def __init__(self, conn):
+            self.conn = conn
+            self.put = []
+
+        def getconn(self):
+            return self.conn
+
+        def putconn(self, conn, close=False):
+            self.put.append((conn, close))
+
+    conn = _FakeConn()
+    pool = _FakePool(conn)
+    monkeypatch.setattr(
+        worker,
+        "settings",
+        dataclasses.replace(worker.settings, database_url="postgresql://test/db"),
+    )
+    monkeypatch.setattr(worker, "_db_pool", pool)
+    monkeypatch.setattr(worker, "_db_pool_url", "postgresql://test/db")
+
+    with worker.db_connection() as borrowed:
+        assert borrowed is conn
+    assert conn.commits == 1
+    assert pool.put == [(conn, False)]
+
+    with pytest.raises(RuntimeError):
+        with worker.db_connection():
+            raise RuntimeError("boom")
+    assert conn.rollbacks == 1
+    assert pool.put[-1] == (conn, False)
+
+
+class _RetryRedis:
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.expires: dict[str, int] = {}
+        self.acked: list[tuple[str, str, str]] = []
+        self.dlq: list[tuple[str, dict[str, object]]] = []
+
+    def incr(self, key: str) -> int:
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    def expire(self, key: str, ttl: int) -> bool:
+        self.expires[key] = ttl
+        return True
+
+    def xadd(self, stream: str, fields: dict[str, object], *args, **kwargs) -> str:
+        self.dlq.append((stream, fields))
+        return "1-0"
+
+    def xack(self, stream: str, group: str, message_id: str) -> int:
+        self.acked.append((stream, group, message_id))
+        return 1
+
+
+def test_handle_message_retries_generic_failure_then_dead_letters(monkeypatch):
+    monkeypatch.setattr(
+        worker, "settings", dataclasses.replace(worker.settings, kyc_max_delivery_attempts=3)
+    )
+    fake_redis = _RetryRedis()
+    consumer = worker.KYCWorker(model_loader=worker.ModelLoader())
+    consumer._redis_client = fake_redis
+    monkeypatch.setattr(worker, "mark_failed", lambda *args, **kwargs: None)
+
+    def failing_process_job(payload, model_loader):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(worker, "process_job", failing_process_job)
+    raw_payload = json.dumps(GOOD_PAYLOAD)
+
+    for _ in range(2):
+        consumer._handle_message(("7-0", {"payload": raw_payload}))
+    assert fake_redis.acked == []
+    assert fake_redis.dlq == []
+
+    consumer._handle_message(("7-0", {"payload": raw_payload}))
+    assert fake_redis.acked == [
+        (worker.settings.kyc_stream, worker.settings.kyc_consumer_group, "7-0")
+    ]
+    assert len(fake_redis.dlq) == 1
+    dlq_stream, dlq_fields = fake_redis.dlq[0]
+    assert dlq_stream == worker.settings.kyc_dead_letter_stream
+    assert dlq_fields["payload"] == raw_payload
+    assert dlq_fields["attempts"] == "3"
+    assert dlq_fields["error_type"] == "RuntimeError"
+    assert dlq_fields["verification_id"] == GOOD_PAYLOAD["verification_id"]
+    assert fake_redis.counts[f"{worker.settings.kyc_stream}:delivery:{worker.settings.kyc_consumer_group}:7-0"] == 3
+    assert all(ttl > 0 for ttl in fake_redis.expires.values())

@@ -7,6 +7,31 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// saveVerificationTokenScript atomically rotates a user's verification token:
+// drop the previous reverse-index entry (if any), then write both mappings.
+var saveVerificationTokenScript = redis.NewScript(`
+local old = redis.call('GET', KEYS[1])
+if old and old ~= '' then
+  redis.call('DEL', 'verify:' .. old)
+end
+redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[2])
+return 1
+`)
+
+// deleteVerificationTokenScript atomically removes a token and its reverse
+// index entry, but only when the token still exists (a stale delete must not
+// unlink a newer token).
+var deleteVerificationTokenScript = redis.NewScript(`
+local userID = redis.call('GET', KEYS[1])
+if not userID then
+  return 0
+end
+redis.call('DEL', 'verify:user:' .. userID)
+redis.call('DEL', KEYS[1])
+return 1
+`)
+
 type VerificationRepository struct {
 	Redis *redis.Client
 }
@@ -21,22 +46,13 @@ func (r *VerificationRepository) SaveVerificationToken(userID string, token stri
 
 	ctx := context.Background()
 
-	oldToken, err := r.Redis.Get(ctx, "verify:user:"+userID).Result()
-	if err == nil && oldToken != "" {
-		r.Redis.Del(ctx, "verify:"+oldToken)
-	}
-
-	// save new token
-
-	if err := r.Redis.Set(ctx, "verify:"+token, userID, 24*time.Hour).Err(); err != nil {
-		return err
-	}
-
-	return r.Redis.Set(
+	return saveVerificationTokenScript.Run(
 		ctx,
-		"verify:user:"+userID,
+		r.Redis,
+		[]string{"verify:user:" + userID, "verify:" + token},
+		userID,
+		int((24 * time.Hour).Seconds()),
 		token,
-		24*time.Hour,
 	).Err()
 }
 
@@ -74,13 +90,9 @@ func (r *VerificationRepository) DeleteVerificationToken(token string) error {
 
 	ctx := context.Background()
 
-	userID, err := r.Redis.Get(ctx, "verify:"+token).Result()
-	if err == nil {
-		r.Redis.Del(ctx, "verify:user:"+userID)
-	}
-
-	return r.Redis.Del(
+	return deleteVerificationTokenScript.Run(
 		ctx,
-		"verify:"+token,
+		r.Redis,
+		[]string{"verify:" + token},
 	).Err()
 }

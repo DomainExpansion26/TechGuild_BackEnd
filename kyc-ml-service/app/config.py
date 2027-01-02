@@ -94,6 +94,7 @@ class Settings:
     # --- PostgreSQL ---
     database_url: str = ""
     db_connect_timeout: int = 10
+    db_pool_max_connections: int = 5
 
     # --- Redis Stream consumer ---
     kyc_stream: str = "kyc:verification:jobs"
@@ -101,6 +102,9 @@ class Settings:
     kyc_consumer_name: str = ""
     kyc_batch_size: int = 10
     kyc_block_ms: int = 5000
+    kyc_pending_claim_idle_ms: int = 60000
+    kyc_max_delivery_attempts: int = 3
+    kyc_dead_letter_stream: str = "kyc:verification:jobs:dead"
     worker_reconnect_delay_seconds: int = 5
 
     # --- Decision thresholds ---
@@ -148,6 +152,9 @@ class Settings:
     # Wall-clock upper bound for one QR decode. Prevents a slow decode from
     # blocking a job.
     qr_max_decode_seconds: float = 3.0
+    # Upper bound on concurrent QR decode threads. A decode stuck in native
+    # code is abandoned on timeout but keeps its slot until it returns.
+    qr_max_concurrent_decodes: int = 2
 
     # --- Mock model outputs (used only when ml_mode == "mock") ---
     mock_ocr_confidence: float = 0.95
@@ -213,11 +220,21 @@ class Settings:
             redis_socket_timeout=_env_int("REDIS_SOCKET_TIMEOUT", 15),
             database_url=normalize_database_url(_env_str("DATABASE_URL", "")),
             db_connect_timeout=_env_int("DB_CONNECT_TIMEOUT", 10),
+            db_pool_max_connections=_env_int("DB_POOL_MAX_CONNECTIONS", 5),
             kyc_stream=_env_str("KYC_STREAM", "kyc:verification:jobs"),
             kyc_consumer_group=_env_str("KYC_CONSUMER_GROUP", "kyc_ml_workers"),
             kyc_consumer_name=_env_str("KYC_CONSUMER_NAME", ""),
             kyc_batch_size=_env_int("KYC_BATCH_SIZE", 10),
             kyc_block_ms=_env_int("KYC_BLOCK_MS", 5000),
+            kyc_pending_claim_idle_ms=_env_int(
+                "KYC_PENDING_CLAIM_IDLE_MS", 60000
+            ),
+            kyc_max_delivery_attempts=_env_int(
+                "KYC_MAX_DELIVERY_ATTEMPTS", 3
+            ),
+            kyc_dead_letter_stream=_env_str(
+                "KYC_DEAD_LETTER_STREAM", "kyc:verification:jobs:dead"
+            ),
             worker_reconnect_delay_seconds=_env_int(
                 "WORKER_RECONNECT_DELAY_SECONDS", 5
             ),
@@ -249,6 +266,7 @@ class Settings:
             qr_decode_enabled=_env_bool("QR_DECODE_ENABLED", True),
             qr_verification_required=_env_bool("QR_VERIFICATION_REQUIRED", False),
             qr_max_decode_seconds=_env_float("QR_MAX_DECODE_SECONDS", 3.0),
+            qr_max_concurrent_decodes=_env_int("QR_MAX_CONCURRENT_DECODES", 2),
             mock_ocr_confidence=_env_float("MOCK_OCR_CONFIDENCE", 0.95),
             mock_face_similarity=_env_float("MOCK_FACE_SIMILARITY", 0.88),
             mock_liveness_score=_env_float("MOCK_LIVENESS_SCORE", 0.96),
@@ -320,6 +338,21 @@ class Settings:
                 "THRESHOLD_LIVE_REJECT must be lower than THRESHOLD_LIVE_PASS"
             )
 
+        for name, value in (
+            (
+                "DOC_IN_SELFIE_NAME_MATCH_THRESHOLD",
+                self.doc_in_selfie_name_match_threshold,
+            ),
+            ("DOC_IN_SELFIE_MIN_CONFIDENCE", self.doc_in_selfie_min_confidence),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be between 0 and 1, got {value}")
+        if not 0 <= self.doc_in_selfie_manual_threshold < self.doc_in_selfie_approve_threshold <= 100:
+            raise ValueError(
+                "DOC_IN_SELFIE_APPROVE_THRESHOLD must be greater than "
+                "DOC_IN_SELFIE_MANUAL_THRESHOLD, both within 0..100"
+            )
+
         if self.ml_mode not in {"real", "mock"}:
             raise ValueError(
                 f"ML_MODE must be 'real' or 'mock', got {self.ml_mode!r}"
@@ -341,6 +374,8 @@ class Settings:
         # `not (x > 0)` also rejects NaN, which `x <= 0` would let through.
         if not (self.qr_max_decode_seconds > 0):
             raise ValueError("QR_MAX_DECODE_SECONDS must be greater than zero")
+        if self.qr_max_concurrent_decodes <= 0:
+            raise ValueError("QR_MAX_CONCURRENT_DECODES must be greater than zero")
         if self.face_detect_max_side < 160:
             raise ValueError("FACE_DETECT_MAX_SIDE must be at least 160")
 
@@ -376,6 +411,16 @@ class Settings:
             raise ValueError("KYC_BATCH_SIZE must be greater than zero")
         if self.kyc_block_ms <= 0:
             raise ValueError("KYC_BLOCK_MS must be greater than zero")
+        if self.db_pool_max_connections <= 0:
+            raise ValueError("DB_POOL_MAX_CONNECTIONS must be greater than zero")
+        if self.kyc_pending_claim_idle_ms < 0:
+            raise ValueError(
+                "KYC_PENDING_CLAIM_IDLE_MS must be greater than or equal to zero"
+            )
+        if self.kyc_max_delivery_attempts <= 0:
+            raise ValueError("KYC_MAX_DELIVERY_ATTEMPTS must be greater than zero")
+        if not self.kyc_dead_letter_stream.strip():
+            raise ValueError("KYC_DEAD_LETTER_STREAM must not be empty")
         if self.redis_ssl_cert_reqs not in {"none", "optional", "required"}:
             raise ValueError(
                 "REDIS_SSL_CERT_REQS must be one of none/optional/required, "
